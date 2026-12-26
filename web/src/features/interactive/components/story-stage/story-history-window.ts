@@ -14,10 +14,27 @@ interface StoryHistoryWindow {
 const DEFAULT_LIMITS: CacheLimits = { maxTurns: STORY_HISTORY_CACHE_MAX_TURNS, maxBytes: STORY_HISTORY_CACHE_MAX_BYTES }
 const turnBytesCache = new WeakMap<TurnEvent, number>()
 
+function estimateTurnBytes(turn: TurnEvent): number {
+  let chars = 80
+    + (turn.id?.length ?? 0)
+    + (turn.branch_id?.length ?? 0)
+    + (turn.ts?.length ?? 0)
+    + (turn.user?.length ?? 0)
+    + (turn.narrative?.length ?? 0)
+    + (turn.thinking?.length ?? 0)
+  if (turn.display_events) {
+    for (const ev of turn.display_events) {
+      chars += 48 + (ev.content?.length ?? 0) + (ev.args?.length ?? 0) + (ev.result?.length ?? 0)
+    }
+  }
+  if (turn.attachments) chars += turn.attachments.length * 96
+  return Math.max(1, chars * 2)
+}
+
 function turnBytes(turn: TurnEvent) {
   let est = turnBytesCache.get(turn)
   if (est === undefined) {
-    try { est = Math.max(1, JSON.stringify(turn).length * 2) } catch { est = STORY_HISTORY_CACHE_MAX_BYTES }
+    est = estimateTurnBytes(turn)
     turnBytesCache.set(turn, est)
   }
   return est
@@ -94,13 +111,17 @@ export function useStoryHistoryWindow(stageKey: string, snapshot: Snapshot | nul
   useEffect(() => setHistoryWindow((c) => reconcileStoryHistoryWindow(c, stageKey, snapshot)), [snapshot, stageKey])
   const historySnapshot = useMemo(() => projectStoryHistorySnapshot(snapshot, historyWindow, stageKey), [historyWindow, snapshot, stageKey])
   const byCursor = useMemo(() => new Map(details.map((t) => [t.execution_cursor, t])), [details])
-  const displaySnapshot = useMemo(() => historySnapshot && ({
-    ...historySnapshot,
-    turns: historySnapshot.turns.map((turn) => {
+  const displaySnapshot = useMemo(() => {
+    if (!historySnapshot || byCursor.size === 0) return historySnapshot
+    let changed = false
+    const nextTurns = historySnapshot.turns.map((turn) => {
       const d = turn.execution_cursor && byCursor.get(turn.execution_cursor)
-      return d ? { ...turn, thinking: d.thinking, display_events: d.display_events, execution_cursor: undefined } : turn
-    }),
-  }), [byCursor, historySnapshot])
+      if (!d) return turn
+      changed = true
+      return { ...turn, thinking: d.thinking, display_events: d.display_events, execution_cursor: undefined }
+    })
+    return changed ? { ...historySnapshot, turns: nextTurns } : historySnapshot
+  }, [byCursor, historySnapshot])
 
   const detailLimits = { maxTurns: STORY_HISTORY_CACHE_MAX_TURNS, maxBytes: Math.max(0, STORY_HISTORY_CACHE_MAX_BYTES - historyWindow.approximateBytes) }
   useEffect(() => {

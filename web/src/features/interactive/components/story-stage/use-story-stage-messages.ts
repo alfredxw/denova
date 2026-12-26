@@ -105,34 +105,56 @@ export function useStoryStageMessages({
     return Boolean(last && latestLiveTurn && belongsToStage(stageKey) && normalizeContent(last.user) === normalizeContent(latestLiveTurn.user) && normalizeContent(last.narrative) === normalizeContent(latestLiveTurn.narrative))
   }, [belongsToStage, latestLiveTurn, snapshot?.turns, stageKey])
 
-  const agentMessages = useMemo(() => reconcileTimelineItems([
-    ...storyPathTurns.flatMap((turn) => projectTurn(turn, optimisticInteractiveImages[turn.id], renderKeyFor)),
-    ...(snapshot?.pending_display_events || []).filter((e) => !liveMessages.some((m) => m.id === e.id)).map((e, i) => createAgentDataMessage({
-      id: e.id || `pending-${e.role}-${i}`, type: e.role === 'todo_updated' ? 'agent-todo' : 'agent-context-compaction',
-      data: e.role === 'todo_updated' ? JSON.parse(e.content || '{}') : { ...e, status: e.status || 'success' }, metadata: displayMeta(e),
-    })),
-    ...(hasPersistedLiveTurn ? [] : liveMessages.filter((m) => !agentMessageHasDataPart(m, 'agent-token-usage'))),
-    ...(pendingAsk ? [createAgentDataMessage({ id: `ask:${pendingAsk.id}`, type: 'agent-ask', data: { ...pendingAsk } })] : []),
-  ]), [hasPersistedLiveTurn, liveMessages, optimisticInteractiveImages, pendingAsk, renderKeyFor, snapshot?.pending_display_events, storyPathTurns])
+  // Project persisted turns independently from streaming liveMessages so historical message references stay stable.
+  const persistedTurnMessages = useMemo(
+    () => storyPathTurns.flatMap((turn) => projectTurn(turn, optimisticInteractiveImages[turn.id], renderKeyFor)),
+    [optimisticInteractiveImages, renderKeyFor, storyPathTurns],
+  )
 
-  const turnNavigationItems = useMemo<TurnNavigationItem[]>(() => {
-    const items: TurnNavigationItem[] = storyPathTurns.map((t) => ({ anchorId: t.id, user: t.user, narrative: sanitizeStoredNarrative(t.narrative), contextOnly: t.user_context_only }))
-    if (!hasPersistedLiveTurn && latestLiveTurn) items.push({ anchorId: liveTurnNavigationAnchorId, user: latestLiveTurn.user, narrative: latestLiveTurn.narrative, pending: streaming || !latestLiveTurn.narrative.trim() })
-    return items
-  }, [hasPersistedLiveTurn, latestLiveTurn, liveTurnNavigationAnchorId, storyPathTurns, streaming])
+  const persistedNavItems = useMemo<TurnNavigationItem[]>(
+    () => storyPathTurns.map((t) => ({ anchorId: t.id, user: t.user, narrative: sanitizeStoredNarrative(t.narrative), contextOnly: t.user_context_only })),
+    [storyPathTurns],
+  )
 
-  const tokenUsageMessages = useMemo(() => {
-    const merged: AgentUIMessage[] = (snapshot?.token_usage_events || []).map((e: TokenUsageEvent, i) => {
+  const persistedTokenUsage = useMemo<AgentUIMessage[]>(
+    () => (snapshot?.token_usage_events || []).map((e: TokenUsageEvent, i) => {
       const id = e.run_id || e.id || `token-usage-${i + 1}`
       return { id, kind: 'token_usage', metadata: { run_id: e.run_id || undefined, agent_kind: e.agent_kind || undefined, created_at: e.created_at }, data: { ...e, id, role: 'token_usage' } }
-    })
+    }),
+    [snapshot?.token_usage_events],
+  )
+
+  const agentMessages = useMemo(() => {
+    const pendingEvents = snapshot?.pending_display_events || []
+    const liveWithoutUsage = hasPersistedLiveTurn ? [] : liveMessages.filter((m) => !agentMessageHasDataPart(m, 'agent-token-usage'))
+    if (!pendingEvents.length && !liveWithoutUsage.length && !pendingAsk) return persistedTurnMessages
+    return reconcileTimelineItems([
+      ...persistedTurnMessages,
+      ...pendingEvents.filter((e) => !liveMessages.some((m) => m.id === e.id)).map((e, i) => createAgentDataMessage({
+        id: e.id || `pending-${e.role}-${i}`, type: e.role === 'todo_updated' ? 'agent-todo' : 'agent-context-compaction',
+        data: e.role === 'todo_updated' ? JSON.parse(e.content || '{}') : { ...e, status: e.status || 'success' }, metadata: displayMeta(e),
+      })),
+      ...liveWithoutUsage,
+      ...(pendingAsk ? [createAgentDataMessage({ id: `ask:${pendingAsk.id}`, type: 'agent-ask', data: { ...pendingAsk } })] : []),
+    ])
+  }, [hasPersistedLiveTurn, liveMessages, pendingAsk, persistedTurnMessages, snapshot?.pending_display_events])
+
+  const turnNavigationItems = useMemo<TurnNavigationItem[]>(() => {
+    if (hasPersistedLiveTurn || !latestLiveTurn) return persistedNavItems
+    return [...persistedNavItems, { anchorId: liveTurnNavigationAnchorId, user: latestLiveTurn.user, narrative: latestLiveTurn.narrative, pending: streaming || !latestLiveTurn.narrative.trim() }]
+  }, [hasPersistedLiveTurn, latestLiveTurn, liveTurnNavigationAnchorId, persistedNavItems, streaming])
+
+  const liveTokenUsage = useMemo(() => liveMessages.filter((m) => m.kind === 'token_usage'), [liveMessages])
+  const tokenUsageMessages = useMemo(() => {
+    if (!liveTokenUsage.length) return selectAgentTokenUsageRecords(persistedTokenUsage)
+    const merged = [...persistedTokenUsage]
     const runKey = (m: AgentUIMessage) => (typeof m.data?.run_id === 'string' && m.data.run_id) || m.metadata?.run_id || ''
-    for (const next of liveMessages.filter((m) => m.kind === 'token_usage')) {
+    for (const next of liveTokenUsage) {
       const id = runKey(next), idx = id ? merged.findIndex((item) => runKey(item) === id) : -1
       if (idx >= 0) merged[idx] = next; else merged.push(next)
     }
     return selectAgentTokenUsageRecords(merged)
-  }, [liveMessages, snapshot?.token_usage_events])
+  }, [liveTokenUsage, persistedTokenUsage])
 
   const turnsById = useMemo(() => new Map<string, TurnEvent>((snapshot?.turns || []).map((t) => [t.id, t])), [snapshot?.turns])
   return { agentMessages, tokenUsageMessages, turnNavigationItems, turnsById }

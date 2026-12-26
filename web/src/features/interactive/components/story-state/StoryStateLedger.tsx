@@ -480,24 +480,24 @@ function StateEntityPanels({ data, layouts, panelMode, onPanelModeChange, actorL
         <StateReveal open={panelMode !== 'collapsed'}>
           <motion.div ref={viewportRef} style={{ height, overflow: 'hidden' }}>
             <div ref={contentRef}>
-              {data.actorLedgers.map((ledger) => (
-                <TabsContent key={ledger.id} value={ledger.id} forceMount hidden={data.selectedTab !== ledger.id} className="mt-0">
-                  <motion.div className="grid min-w-0 items-start @min-[44rem]/state:has-[>aside]:grid-cols-[minmax(0,0.8fr)_minmax(0,2fr)] [&>div]:min-w-0" initial={false} animate={{ opacity: data.selectedTab === ledger.id ? 1 : 0 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
+              {panelMode !== 'collapsed' && data.actorLedgers.map((ledger) => (
+                <TabsContent key={ledger.id} value={ledger.id} className="mt-0">
+                  <motion.div className="grid min-w-0 items-start @min-[44rem]/state:has-[>aside]:grid-cols-[minmax(0,0.8fr)_minmax(0,2fr)] [&>div]:min-w-0" initial={false} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
                     {actorLore && presentation === 'details' && <ActorLorePreview actorId={ledger.id} name={ledger.name} context={actorLore} />}
                     <LedgerBody ledger={ledger} layout={layouts[ledger.templateId]} panelMode={viewMode} emptyLabel={t('storyStage.state.actorEmpty')} cover={actorLore && presentation === 'stage' ? <ActorLorePreview actorId={ledger.id} name={ledger.name} context={actorLore} variant="cover" /> : undefined} onPanelModeChange={onPanelModeChange} />
                   </motion.div>
                 </TabsContent>
               ))}
-              {data.hasWorldFacts && (
-                <TabsContent value={WORLD_STATE_TAB} forceMount hidden={data.selectedTab !== WORLD_STATE_TAB} className="mt-0">
-                  <motion.div initial={false} animate={{ opacity: data.selectedTab === WORLD_STATE_TAB ? 1 : 0 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
+              {panelMode !== 'collapsed' && data.hasWorldFacts && (
+                <TabsContent value={WORLD_STATE_TAB} className="mt-0">
+                  <motion.div initial={false} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
                     <LedgerBody ledger={data.worldLedger} layout={layouts[data.worldLedger.templateId]} panelMode={viewMode} emptyLabel={t('storyStage.state.worldEmpty')} onPanelModeChange={onPanelModeChange} />
                   </motion.div>
                 </TabsContent>
               )}
             </div>
           </motion.div>
-          <ActorArchiveList entries={data.model.archivedActors} />
+          {panelMode !== 'collapsed' && <ActorArchiveList entries={data.model.archivedActors} />}
         </StateReveal>
       </CollapsibleContent>
     </Tabs>
@@ -508,7 +508,7 @@ function LedgerBody({ ledger, layout, panelMode, emptyLabel, onPanelModeChange, 
   ledger: StateLedgerPresentation; layout?: StoryStateTemplateLayout; panelMode: 'preview' | 'expanded'; emptyLabel: string; onPanelModeChange: (mode: StoryStatePanelMode) => void; cover?: ReactNode
 }) {
   const { t } = useTranslation()
-  const groups = applyStoryStateLayout(ledger.groups, layout)
+  const groups = useMemo(() => applyStoryStateLayout(ledger.groups, layout), [layout, ledger.groups])
   const { preview, hidden } = useMemo(() => splitLedgerGroupsForPreview(groups), [groups])
   const expanded = panelMode === 'expanded', decorated = groups.length > 1
   const empty = <Empty className="min-h-20"><EmptyHeader><EmptyMedia variant="icon"><Sparkles /></EmptyMedia><EmptyDescription>{emptyLabel}</EmptyDescription></EmptyHeader></Empty>

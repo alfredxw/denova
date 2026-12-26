@@ -136,8 +136,16 @@ export const useInteractiveStore = create<InteractiveStore>((set) => ({
     return applied
   },
   setStoryStageRun: (stageKey, updater) => set((state) => {
-    const cur = state.storyStageRuns[stageKey] || emptyStoryStageRun()
-    return { storyStageRuns: { ...state.storyStageRuns, [stageKey]: typeof updater === 'function' ? updater(cur) : { ...cur, ...updater } } }
+    const existing = state.storyStageRuns[stageKey]
+    const cur = existing || emptyStoryStageRun()
+    if (typeof updater === 'function') {
+      const next = updater(cur)
+      if (existing && next === cur) return state
+      return { storyStageRuns: { ...state.storyStageRuns, [stageKey]: next } }
+    }
+    const keys = Object.keys(updater) as (keyof StoryStageRunState)[]
+    if (existing && keys.every((k) => Object.is(cur[k], updater[k]))) return state
+    return { storyStageRuns: { ...state.storyStageRuns, [stageKey]: { ...cur, ...updater } } }
   }),
   clearStoryStageRun: (stageKey) => set((state) => {
     if (!state.storyStageRuns[stageKey]) return state

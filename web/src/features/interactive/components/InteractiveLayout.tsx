@@ -2,7 +2,7 @@ import { GameStories } from '@/features/platform/GameStories'
 import { useGameStories } from '@/features/platform/game-story-context'
 import { BUILTIN_GAME_ID } from '@/features/platform/api'
 import loadable from '@loadable/component'
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { GripVertical, PanelRight } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -50,11 +50,17 @@ export function InteractiveLayout({
 }) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const store = useInteractiveStore()
-  const { stories, tellers, planningTemplates, branches, snapshot, currentStoryId, currentBranchId, submode } = store
-  const currentStory = stories.find((s) => s.id === currentStoryId)
-  const currentTeller = resolveNarrativeStyle(tellers, currentStory?.story_teller_id)
-  const styleSceneSuggestions = uniqueStrings((currentTeller?.style_rules || []).map((r) => r.scene.trim()).filter((s) => s && !isGlobalScene(s)))
+  const stories = useInteractiveStore((s) => s.stories)
+  const tellers = useInteractiveStore((s) => s.tellers)
+  const planningTemplates = useInteractiveStore((s) => s.planningTemplates)
+  const branches = useInteractiveStore((s) => s.branches)
+  const snapshot = useInteractiveStore((s) => s.snapshot)
+  const currentStoryId = useInteractiveStore((s) => s.currentStoryId)
+  const currentBranchId = useInteractiveStore((s) => s.currentBranchId)
+  const submode = useInteractiveStore((s) => s.submode)
+  const currentStory = useMemo(() => stories.find((s) => s.id === currentStoryId), [currentStoryId, stories])
+  const currentTeller = useMemo(() => resolveNarrativeStyle(tellers, currentStory?.story_teller_id), [currentStory?.story_teller_id, tellers])
+  const styleSceneSuggestions = useMemo(() => uniqueStrings((currentTeller?.style_rules || []).map((r) => r.scene.trim()).filter((s) => s && !isGlobalScene(s))), [currentTeller])
   const currentBranchSnapshot = snapshot?.story_id === currentStoryId && snapshot.branch_id === currentBranchId ? snapshot : null
 
   const storyIndexSeqRef = useRef(0), snapshotSeqRef = useRef(0), selectionQueueRef = useRef(Promise.resolve())
@@ -72,8 +78,12 @@ export function InteractiveLayout({
   const snapshotPending = !snapshotLoadFailed && Boolean(currentStoryId) && !currentBranchSnapshot && (snapshotLoading || !snapshot || snapshot.story_id !== currentStoryId || snapshot.branch_id !== currentBranchId)
   const displaySnapshot = currentBranchSnapshot ?? (snapshotPending ? fallbackSnapshot : null)
   const currentStageKey = `${workspace || 'current'}:${currentStoryId || 'none'}:${currentBranchId || displaySnapshot?.branch_id || 'main'}`
-  const activeRun = store.storyStageRuns[currentStageKey]
-  const branchPlanEditingDisabled = !currentBranchSnapshot || Boolean(activeRun && (activeRun.streaming || activeRun.runtime.phase !== 'idle'))
+  // Narrow boolean selector prevents InteractiveLayout from re-rendering on streaming token deltas.
+  const stageRunActive = useInteractiveStore((s) => {
+    const run = s.storyStageRuns[currentStageKey]
+    return Boolean(run && (run.streaming || run.runtime.phase !== 'idle'))
+  })
+  const branchPlanEditingDisabled = !currentBranchSnapshot || stageRunActive
 
   useEffect(() => setBranchCreationSource(null), [currentStoryId])
 
@@ -149,12 +159,12 @@ export function InteractiveLayout({
 
   useEffect(() => { if (!active || !isMobile || submode !== 'story') setMobileSnapshotOpen(false) }, [active, isMobile, submode])
 
-  const commitStoryUpdate = async (storyId: string, input: InteractiveStoryUpdateInput, opts?: { guardActive?: boolean; reloadSnapshot?: boolean; optimistic?: boolean }) => {
+  const commitStoryUpdate = useCallback(async (storyId: string, input: InteractiveStoryUpdateInput, opts?: { guardActive?: boolean; reloadSnapshot?: boolean; optimistic?: boolean }) => {
     const updated = await updateInteractiveStory(storyId, input), s = useInteractiveStore.getState()
     if (opts?.guardActive && s.currentStoryId !== storyId) return
     if (opts?.optimistic !== false) { s.setStories(mergePreferred(s.stories, updated), updated.id); await reloadStories(updated) } else await reloadStories()
     if (opts?.reloadSnapshot) await reloadSnapshot(undefined, storyId, { silent: true })
-  }
+  }, [reloadSnapshot, reloadStories])
 
   const handleStorySelect = useCallback((storyId: string) => {
     setMobileSnapshotOpen(false)
@@ -189,14 +199,14 @@ export function InteractiveLayout({
     s.setCurrentStoryId(story.id); s.setStories(mergePreferred(s.stories, story), story.id); await reloadStories(story)
     return story
   }
-  const handleDeleteStories = async (storyIds: string[]) => {
+  const handleDeleteStories = useCallback(async (storyIds: string[]) => {
     const ids = uniqueStrings(storyIds.filter(Boolean))
     if (!ids.length) return
     const results = await Promise.allSettled(ids.map((id) => deleteInteractiveStory(id)))
     await reloadStories()
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
     if (failed) { console.error('[interactive-layout] Failed to delete stories', failed.reason); throw failed.reason instanceof Error ? failed.reason : new Error(String(failed.reason)) }
-  }
+  }, [reloadStories])
   const handleStorySetupUpdate = async (input: StoryCreateInput) => {
     if (!currentStoryId) return
     const { custom_agent_id: _a, profile_id: _p, thinking_level: _t, initial_trait_rolls: _r, ...patch } = input
@@ -227,17 +237,22 @@ export function InteractiveLayout({
   const handleDeleteBranch = async (branchId: string) => {
     if (!currentStoryId) return
     await deleteInteractiveBranch(currentStoryId, branchId)
-    if (branchId === currentBranchId) store.setCurrentBranchId('main')
+    if (branchId === currentBranchId) useInteractiveStore.getState().setCurrentBranchId('main')
     await reloadSnapshot(branchId === currentBranchId ? 'main' : undefined); await reloadStories()
   }
 
-  const updateDisplayPref = (value: StoryStateDisplayPreference) => { setStateDisplayPref(value); writeStoryStateDisplayPreference(value) }
-  const handleStoryStageDone = useCallback((options?: { silent?: boolean }) => reloadSnapshot(undefined, undefined, options), [reloadSnapshot])
+  const updateDisplayPref = useCallback((value: StoryStateDisplayPreference) => { setStateDisplayPref(value); writeStoryStateDisplayPreference(value) }, [])
+  const handleStoryStageDone = useCallback((options?: { silent?: boolean; includeBranches?: boolean }) => reloadSnapshot(undefined, undefined, options), [reloadSnapshot])
+  const handleStoryRename = useCallback((id: string, title: string) => commitStoryUpdate(id, { title }), [commitStoryUpdate])
+  const pickerProps = useMemo(() => ({
+    stories, currentStoryId, onSelect: handleStorySelect, onCreate: () => undefined, onDeleteStories: handleDeleteStories, onRenameStory: handleStoryRename,
+  }), [currentStoryId, handleDeleteStories, handleStoryRename, handleStorySelect, stories])
 
   if (storyIndexLoading || resourcesLoading || loadedWorkspace !== workspace) {
     return <LoadingState label={t('interactiveLayout.loading')} className="h-full min-h-0 bg-[var(--nova-bg)]" />
   }
-  const pickerProps = { stories, currentStoryId, onSelect: handleStorySelect, onCreate: () => undefined, onDeleteStories: handleDeleteStories, onRenameStory: (id: string, title: string) => commitStoryUpdate(id, { title }) }
+
+  const showingTimeline = submode === 'timeline'
 
   return (
     <GameStories key={projectId || 'current'} projectId={projectId} active={active} createStoryNonce={createStoryNonce} selectBuiltinStoryNonce={selectBuiltinStoryNonce} builtinPicker={pickerProps}>
@@ -245,54 +260,55 @@ export function InteractiveLayout({
         <div data-testid="interactive-shell" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--nova-bg)]">
           <div className="flex min-h-0 flex-1">
             <div className="flex min-w-0 flex-1 flex-col bg-[var(--nova-surface-2)]">
-              <motion.div key={submode} variants={panelPresence} initial="initial" animate="animate" transition={{ duration: 0.2, ease: novaEase }} className="flex min-h-0 flex-1 flex-col">
-                {submode === 'timeline' ? (
+              {showingTimeline && (
+                <motion.div key="timeline" variants={panelPresence} initial="initial" animate="animate" transition={{ duration: 0.2, ease: novaEase }} className="flex min-h-0 flex-1 flex-col">
                   <BranchTimeline
                     fallback={<LoadingState label={t('common.loading')} />} projectId={projectId} snapshot={displaySnapshot} branches={branches} currentBranchId={currentBranchId}
                     onSwitchBranch={handleSwitchBranch} onCreateBranch={handleCreateBranch} onDeleteBranch={handleDeleteBranch}
-                    onBackToStory={() => store.setSubmode('story')} headerControls={<StoryPicker {...pickerProps} hideCreate />}
+                    onBackToStory={() => useInteractiveStore.getState().setSubmode('story')} headerControls={<StoryPicker {...pickerProps} hideCreate />}
                   />
-                ) : (
-                  <StoryWorkspace
-                    rightPanelVisible={rightPanelVisible} onToggleRightPanel={onToggleRightPanel}
-                    mobileConsoleOpen={mobileSnapshotOpen} onMobileConsoleOpenChange={setMobileSnapshotOpen}
-                    story={(
-                      <StoryStage
-                        active={active} projectId={projectId} workspace={workspace} styleSceneSuggestions={styleSceneSuggestions}
-                        stories={stories} story={currentStory} tellers={tellers} planningTemplates={planningTemplates} imagePresets={imagePresets}
-                        storyId={currentStoryId} branchId={currentBranchId} snapshot={displaySnapshot} snapshotLoading={snapshotPending}
-                        loreEmpty={loreEmpty} loreItems={loreItems} bookOpeningPresets={bookOpeningPresets}
-                        directorPanelVisible={isMobile ? mobileSnapshotOpen : rightPanelVisible} stateDisplayPreference={stateDisplayPref}
-                        onStorySelect={handleStorySelect} onStoryCreate={handleCreateStory} onStorySetupUpdate={handleStorySetupUpdate}
-                        onStoryDelete={handleDeleteStories} onStoryRename={(id, title) => commitStoryUpdate(id, { title })} onRequestLoreInit={onRequestLoreInit}
-                        onOpenDirectorConfig={() => { onOpenPresets?.(); setMobileSnapshotOpen(false) }}
-                        onToggleDirectorPanel={isMobile ? () => setMobileSnapshotOpen((open) => !open) : onToggleRightPanel}
-                        onRequestCreateBranch={setBranchCreationSource} onStateDisplayPreferenceChange={updateDisplayPref}
-                        onTurnPersisted={handleTurnPersisted} onDone={handleStoryStageDone}
-                      />
-                    )}
-                    console={(
-                      <DirectorConsole
-                        projectId={projectId} loreItems={loreItems} storyId={currentStoryId} story={currentStory}
-                        planningTemplates={planningTemplates} tellers={tellers} imagePresets={imagePresets}
-                        onPlanningTemplateChange={(planning_template_id) => currentStoryId ? commitStoryUpdate(currentStoryId, { planning_template_id }, { reloadSnapshot: true }) : undefined}
-                        onStoryUpdate={(input) => currentStoryId ? commitStoryUpdate(currentStoryId, input, { guardActive: true, reloadSnapshot: Boolean(input.module_refs || input.state_schema_policy) }) : undefined}
-                        onOpenPresets={onOpenPresets} branchId={currentBranchId || displaySnapshot?.branch_id || ''} branches={branches} snapshot={displaySnapshot}
-                        branchPlanEditingDisabled={branchPlanEditingDisabled}
-                        onPresentationChange={async (turnId, patch: TurnPresentationPatch) => {
-                          if (!currentStoryId || !currentBranchId) throw new Error(t('storyStage.presentation.updateFailed'))
-                          await updateInteractiveTurnPresentation(currentStoryId, turnId, { branch_id: currentBranchId, presentation: patch })
-                          const cur = useInteractiveStore.getState()
-                          if (cur.currentStoryId === currentStoryId && cur.currentBranchId === currentBranchId) await reloadSnapshot(currentBranchId, currentStoryId, { silent: true })
-                        }}
-                        onBranchPlanUpdate={handleBranchPlanUpdate} stateError={displaySnapshot?.current_turn?.state_error || ''}
-                        stateDisplayPreference={stateDisplayPref} onStateDisplayPreferenceChange={updateDisplayPref}
-                        onSwitchBranch={handleSwitchBranch} onOpenBranchTimeline={() => { setMobileSnapshotOpen(false); store.setSubmode('timeline') }}
-                      />
-                    )}
-                  />
-                )}
-              </motion.div>
+                </motion.div>
+              )}
+              <div hidden={showingTimeline} className={showingTimeline ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
+                <StoryWorkspace
+                  rightPanelVisible={rightPanelVisible} onToggleRightPanel={onToggleRightPanel}
+                  mobileConsoleOpen={mobileSnapshotOpen} onMobileConsoleOpenChange={setMobileSnapshotOpen}
+                  story={(
+                    <StoryStage
+                      active={active && !showingTimeline} projectId={projectId} workspace={workspace} styleSceneSuggestions={styleSceneSuggestions}
+                      stories={stories} story={currentStory} tellers={tellers} planningTemplates={planningTemplates} imagePresets={imagePresets}
+                      storyId={currentStoryId} branchId={currentBranchId} snapshot={displaySnapshot} snapshotLoading={snapshotPending}
+                      loreEmpty={loreEmpty} loreItems={loreItems} bookOpeningPresets={bookOpeningPresets}
+                      directorPanelVisible={isMobile ? mobileSnapshotOpen : rightPanelVisible} stateDisplayPreference={stateDisplayPref}
+                      onStorySelect={handleStorySelect} onStoryCreate={handleCreateStory} onStorySetupUpdate={handleStorySetupUpdate}
+                      onStoryDelete={handleDeleteStories} onStoryRename={handleStoryRename} onRequestLoreInit={onRequestLoreInit}
+                      onOpenDirectorConfig={() => { onOpenPresets?.(); setMobileSnapshotOpen(false) }}
+                      onToggleDirectorPanel={isMobile ? () => setMobileSnapshotOpen((open) => !open) : onToggleRightPanel}
+                      onRequestCreateBranch={setBranchCreationSource} onStateDisplayPreferenceChange={updateDisplayPref}
+                      onTurnPersisted={handleTurnPersisted} onDone={handleStoryStageDone}
+                    />
+                  )}
+                  console={(
+                    <DirectorConsole
+                      projectId={projectId} loreItems={loreItems} storyId={currentStoryId} story={currentStory}
+                      planningTemplates={planningTemplates} tellers={tellers} imagePresets={imagePresets}
+                      onPlanningTemplateChange={(planning_template_id) => currentStoryId ? commitStoryUpdate(currentStoryId, { planning_template_id }, { reloadSnapshot: true }) : undefined}
+                      onStoryUpdate={(input) => currentStoryId ? commitStoryUpdate(currentStoryId, input, { guardActive: true, reloadSnapshot: Boolean(input.module_refs || input.state_schema_policy) }) : undefined}
+                      onOpenPresets={onOpenPresets} branchId={currentBranchId || displaySnapshot?.branch_id || ''} branches={branches} snapshot={displaySnapshot}
+                      branchPlanEditingDisabled={branchPlanEditingDisabled}
+                      onPresentationChange={async (turnId, patch: TurnPresentationPatch) => {
+                        if (!currentStoryId || !currentBranchId) throw new Error(t('storyStage.presentation.updateFailed'))
+                        await updateInteractiveTurnPresentation(currentStoryId, turnId, { branch_id: currentBranchId, presentation: patch })
+                        const cur = useInteractiveStore.getState()
+                        if (cur.currentStoryId === currentStoryId && cur.currentBranchId === currentBranchId) await reloadSnapshot(currentBranchId, currentStoryId, { silent: true })
+                      }}
+                      onBranchPlanUpdate={handleBranchPlanUpdate} stateError={displaySnapshot?.current_turn?.state_error || ''}
+                      stateDisplayPreference={stateDisplayPref} onStateDisplayPreferenceChange={updateDisplayPref}
+                      onSwitchBranch={handleSwitchBranch} onOpenBranchTimeline={() => { setMobileSnapshotOpen(false); useInteractiveStore.getState().setSubmode('timeline') }}
+                    />
+                  )}
+                />
+              </div>
             </div>
           </div>
         </div>

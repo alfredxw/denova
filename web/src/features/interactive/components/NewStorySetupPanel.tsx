@@ -149,7 +149,7 @@ export function NewStorySetupPanel({
     setProtagonist((cur) => (sameProtagonist(cur, selected) ? cur : selected))
   }, [loreItems, rememberedProtagonist, protagonist.mode, story])
 
-  const formDefaults: GameCreationDefaults = {
+  const formDefaults = useMemo<GameCreationDefaults>(() => ({
     narrative_style_id: settings.moduleRefs.narrative_style_disabled ? '' : settings.moduleRefs.narrative_style_id,
     image_preset_id: settings.moduleRefs.image_preset_disabled ? '' : settings.moduleRefs.image_preset_id,
     actor_state_id: settings.stateSchemaMode === 'generate' ? '' : settings.moduleRefs.actor_state_id,
@@ -157,7 +157,7 @@ export function NewStorySetupPanel({
     event_package_ids: settings.moduleRefs.event_packages_disabled ? [] : settings.moduleRefs.event_package_ids,
     planning_template_id: planningTemplateId,
     default_background: presentationSettings.default_background ? { mode: 'image', item_id: presentationSettings.default_background.item_id, asset_id: presentationSettings.default_background.asset_id } : { mode: 'none' },
-  }
+  }), [planningTemplateId, presentationSettings.default_background, settings.moduleRefs, settings.stateSchemaMode])
 
   const changeSettings = async (next: StorySetupSettings) => {
     const changes: ConversationConfigChanges = {}
@@ -285,7 +285,7 @@ function StoryProtagonistSelector({ projectId, value, loreItems, onChange, onReq
   const selectedChoice = value.mode === 'custom' ? 'custom' : 'lore'
   const avatar = (item: LoreItem | undefined, name: string) => {
     const src = loreImageURL(projectId, item)
-    return src ? <img referrerPolicy="no-referrer" src={src} alt="" className="size-10 shrink-0 rounded-lg border border-border object-cover" />
+    return src ? <img referrerPolicy="no-referrer" src={src} alt="" loading="lazy" decoding="async" className="size-10 shrink-0 rounded-lg border border-border object-cover" />
       : <span className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border bg-muted text-sm font-semibold text-muted-foreground">{Array.from(name)[0] || '?'}</span>
   }
 

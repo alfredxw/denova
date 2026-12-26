@@ -32,12 +32,24 @@ const LAYOUT_STORAGE_KEY = 'nova.interactive.controlSections.v1'
 export const cloneModuleRefs = (refs: StoryDirectorModuleRefs): StoryDirectorModuleRefs => ({ ...refs, event_package_ids: [...(refs.event_package_ids || [])] })
 export const moduleSelectOption = (item: { id: string; name: string }): TuningSelectOption => ({ id: item.id, label: item.name || item.id })
 
+type StoryModuleCatalog = { eventPackages: EventPackageModule[]; ruleSystems: RuleSystemModule[]; actorStates: ActorStateModule[] }
+let inflightModuleCatalog: Promise<StoryModuleCatalog> | null = null
+
+function fetchStoryModuleCatalog(): Promise<StoryModuleCatalog> {
+  if (!inflightModuleCatalog) {
+    inflightModuleCatalog = Promise.all([getEventPackages(), getRuleSystems(), getActorStates()])
+      .then(([eventPackages, ruleSystems, actorStates]) => ({ eventPackages, ruleSystems, actorStates }))
+      .finally(() => { inflightModuleCatalog = null })
+  }
+  return inflightModuleCatalog
+}
+
 export function useStoryModuleCatalog(logTag: string) {
-  const [catalog, setCatalog] = useState<{ eventPackages: EventPackageModule[]; ruleSystems: RuleSystemModule[]; actorStates: ActorStateModule[] }>({ eventPackages: [], ruleSystems: [], actorStates: [] })
+  const [catalog, setCatalog] = useState<StoryModuleCatalog>({ eventPackages: [], ruleSystems: [], actorStates: [] })
   useEffect(() => {
     let cancelled = false
-    void Promise.all([getEventPackages(), getRuleSystems(), getActorStates()])
-      .then(([eventPackages, ruleSystems, actorStates]) => { if (!cancelled) setCatalog({ eventPackages, ruleSystems, actorStates }) })
+    void fetchStoryModuleCatalog()
+      .then((next) => { if (!cancelled) setCatalog(next) })
       .catch((error) => console.error(`[${logTag}] Failed to load story module resources`, error))
     return () => { cancelled = true }
   }, [logTag])

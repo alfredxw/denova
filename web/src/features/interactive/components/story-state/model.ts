@@ -23,8 +23,14 @@ const LONG_TEXT_THRESHOLD = 24
 const BUILTIN_GROUP_PRIORITY: Record<string, number> = { overview: 0, holdings: 1, details: 3 }
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
+const EMPTY_STORY_STATE_MODEL: StoryStateModel = { actors: [], archivedActors: [], worldFacts: [], changes: [], hasState: false }
+const storyStateModelCache = new WeakMap<Snapshot, StoryStateModel>()
+
 export function buildStoryStateModel(snapshot: Snapshot | null): StoryStateModel {
-  const facts = snapshot ? Object.entries(snapshot.state).filter(([, v]) => v !== undefined && v !== null) : []
+  if (!snapshot) return EMPTY_STORY_STATE_MODEL
+  const cached = storyStateModelCache.get(snapshot)
+  if (cached) return cached
+  const facts = Object.entries(snapshot.state).filter(([, v]) => v !== undefined && v !== null)
   const stateObjects = actorEntries(facts)
   const archivedActors = actorArchiveEntries(facts, stateObjects)
   const archivedIds = new Set(archivedActors.map((e) => e.actorId))
@@ -34,7 +40,9 @@ export function buildStoryStateModel(snapshot: Snapshot | null): StoryStateModel
     ...facts.filter(([k]) => k !== 'actors' && k !== 'actor_archives'),
     ...active.filter(([id, a]) => !isActorLike(id, a)).map(([id, a]): [string, unknown] => [actorName(id, a), stateObjectValue(a)]),
   ] satisfies Array<[string, unknown]>).map(([k, v]): [string, unknown] => [k, compactStateValue(v)]).filter(([, v]) => v !== undefined)
-  return { actors, archivedActors, worldFacts, changes: stateChanges(snapshot?.current_turn?.state_delta), hasState: actors.length > 0 || archivedActors.length > 0 || worldFacts.length > 0 }
+  const model: StoryStateModel = { actors, archivedActors, worldFacts, changes: stateChanges(snapshot.current_turn?.state_delta), hasState: actors.length > 0 || archivedActors.length > 0 || worldFacts.length > 0 }
+  storyStateModelCache.set(snapshot, model)
+  return model
 }
 
 export function actorArchiveEntries(stateFacts: Array<[string, unknown]>, actors = actorEntries(stateFacts)): ActorArchiveEntry[] {

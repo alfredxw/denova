@@ -225,7 +225,7 @@ function DesktopTimelineView({ snapshot, nodes, graphBranches, currentBranchId, 
             {layout.positionedNodes.map(({ node, x, y, color, colorSoft }) => (
               <button
                 key={node.id} type="button" data-no-drag onClick={() => onSelectNode(node)}
-                className={`absolute z-10 flex h-[52px] cursor-pointer items-center gap-2 overflow-hidden rounded-[var(--nova-radius)] border px-3 py-1.5 text-left shadow-[0_8px_18px_rgba(0,0,0,0.20)] backdrop-blur transition ${node.id === selectedId ? 'text-[var(--nova-text)] ring-2 ring-white/10' : node.current ? 'text-[var(--nova-text)]' : 'border-[var(--nova-border)] text-[var(--nova-text-muted)] hover:border-[var(--nova-active)] hover:text-[var(--nova-text)]'}`}
+                className={`absolute z-10 flex h-[52px] cursor-pointer items-center gap-2 overflow-hidden rounded-[var(--nova-radius)] border px-3 py-1.5 text-left shadow-[0_8px_18px_rgba(0,0,0,0.20)] transition ${node.id === selectedId ? 'text-[var(--nova-text)] ring-2 ring-white/10' : node.current ? 'text-[var(--nova-text)]' : 'border-[var(--nova-border)] text-[var(--nova-text-muted)] hover:border-[var(--nova-active)] hover:text-[var(--nova-text)]'}`}
                 style={{ left: x, top: y, width: layout.metrics.nodeCardWidth, background: node.id === selectedId ? `linear-gradient(180deg, rgba(50,50,50,0.96), ${colorSoft})` : colorSoft, borderColor: node.id === selectedId || node.current ? color : undefined, boxShadow: node.id === selectedId ? `0 10px 24px rgba(0,0,0,0.28), 0 0 0 1px ${color}33` : undefined }}
                 aria-label={t('branchTimeline.nodeAria', { index: nodeOrderByID.get(node.id) || 1, title: node.title, state: node.current ? t('branchTimeline.currentNode') : node.terminal ? t('branchTimeline.terminalNode') : '' })}
               >
@@ -265,10 +265,18 @@ function MiniMap({ layout, scrollRef, ariaLabel }: { layout: GraphLayout; scroll
   useEffect(() => {
     const s = scrollRef.current
     if (!s) return
-    const sync = () => layout.width > 0 && layout.height > 0 && setVp({ left: (s.scrollLeft / layout.width) * 100, top: (s.scrollTop / layout.height) * 100, width: Math.min(100, (s.clientWidth / layout.width) * 100), height: Math.min(100, (s.clientHeight / layout.height) * 100) })
-    sync(); s.addEventListener('scroll', sync, { passive: true })
-    const obs = new ResizeObserver(sync); obs.observe(s)
-    return () => { s.removeEventListener('scroll', sync); obs.disconnect() }
+    let frame = 0
+    const apply = () => {
+      frame = 0
+      if (layout.width <= 0 || layout.height <= 0) return
+      const next = { left: (s.scrollLeft / layout.width) * 100, top: (s.scrollTop / layout.height) * 100, width: Math.min(100, (s.clientWidth / layout.width) * 100), height: Math.min(100, (s.clientHeight / layout.height) * 100) }
+      setVp((cur) => (cur.left === next.left && cur.top === next.top && cur.width === next.width && cur.height === next.height ? cur : next))
+    }
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(apply) }
+    apply()
+    s.addEventListener('scroll', schedule, { passive: true })
+    const obs = new ResizeObserver(schedule); obs.observe(s)
+    return () => { if (frame) cancelAnimationFrame(frame); s.removeEventListener('scroll', schedule); obs.disconnect() }
   }, [layout.height, layout.width, scrollRef])
   const moveTo = (e: ReactPointerEvent<HTMLDivElement>) => {
     const s = scrollRef.current

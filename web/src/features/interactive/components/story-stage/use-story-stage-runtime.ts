@@ -67,13 +67,13 @@ const runtimeFromActive = (a: ActiveInteractiveChat, connection: StoryStageRunti
 /** Coordinates one durable game agent operation, commands, image generation, and resumable SSE observation. */
 export function useStoryStageRuntime({
   storyId, branchId, stageKey, input, editingTurnId, styleScenes, streaming, branchTerminal, blocked,
-  stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted, onTurnPersisted, onDone,
+  autoImageEnabled = true, stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted, onTurnPersisted, onDone,
 }: {
   storyId: string; branchId: string; stageKey: string; input: string; editingTurnId?: string; styleScenes: string[]
-  streaming: boolean; branchTerminal: boolean; blocked: boolean; stageRun: StoryStageRunState; snapshot: Snapshot | null
+  streaming: boolean; branchTerminal: boolean; blocked: boolean; autoImageEnabled?: boolean; stageRun: StoryStageRunState; snapshot: Snapshot | null
   liveTurnNavigationAnchorId: string; t: TFunction; liveTurn: LiveTurnIdentity; onSubmissionAccepted: () => void
   onTurnPersisted: (event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => Snapshot | void
-  onDone: (options?: { silent?: boolean }) => void | Promise<Snapshot | void>
+  onDone: (options?: { silent?: boolean; includeBranches?: boolean }) => void | Promise<Snapshot | void>
 }) {
   const setStoryStageRun = useInteractiveStore((s) => s.setStoryStageRun)
   const [commandSubmitting, setCommandSubmitting] = useState(false), [queueActionPendingCommandID, setQueueActionPendingCommandID] = useState('')
@@ -230,15 +230,15 @@ export function useStoryStageRuntime({
   async function completeStream({ finishedNormally, receivedPersistedTurn, persistedSnapshot }: StoryStageStreamOutcome) {
     let nextSnapshot: Snapshot | void = persistedSnapshot
     try {
-      if (persistedSnapshot) void Promise.resolve(onDone({ silent: true })).catch((e) => console.warn('[interactive-stage] Silent refresh failed', e))
+      if (persistedSnapshot) void Promise.resolve(onDone({ silent: true, includeBranches: false })).catch((e) => console.warn('[interactive-stage] Silent refresh failed', e))
       else nextSnapshot = await onDone(receivedPersistedTurn ? { silent: true } : undefined)
     } finally { try { await refreshProjection('disconnected') } catch (e) { console.warn('[interactive-stage] Failed to refresh settled projection', e) } }
-    if (finishedNormally && storyId) {
+    if (finishedNormally && storyId && autoImageEnabled) {
       const target = nextSnapshot || snapshot, turn = target?.turns?.[target.turns.length - 1]
       if (turn) {
         const targetBranch = target.branch_id || branchId
         const res = await generateInteractiveImage(storyId, { command_id: autoImageCommandID(storyId, targetBranch, turn.id), branch_id: targetBranch, turn_id: turn.id, source: 'auto', force: false }).catch(() => null)
-        if (res && !res.skipped) { rememberImage(res.image); await onDone({ silent: true }) }
+        if (res && !res.skipped) { rememberImage(res.image); await onDone({ silent: true, includeBranches: false }) }
       }
     }
   }

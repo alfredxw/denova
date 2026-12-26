@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { BookMarked, Bot, ChevronDown, Database, Folder, LayoutGrid, Sparkles, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { ConfigManagerChat } from '@/components/Chat/ConfigManagerChat'
@@ -45,7 +45,8 @@ import { LoreClassificationDialog } from './LoreClassificationDialog'
 import { presetIconActionClassName as iconActionClassName } from './preset-config/PresetEditorChrome'
 import { LoreEditor, OpeningPresetEditor } from './setting-panel/LoreEditor'
 import { EMPTY_IMAGE_PRESETS, EMPTY_STORY_DIRECTORS, EMPTY_TELLERS, reconcileRebasedJSON } from './setting-panel/presetResources'
-import { PresetSettingsPanel } from './setting-panel/PresetSettingsPanel'
+
+const LazyPresetSettingsPanel = lazy(() => import('./setting-panel/PresetSettingsPanel').then((m) => ({ default: m.PresetSettingsPanel })))
 
 const CREATOR_PATH = 'CREATOR.md', CREATOR_ENTRY_ID = '__creator__'
 const UTF8_ENCODER = new TextEncoder()
@@ -67,7 +68,11 @@ interface SettingPanelProps {
 export function SettingPanel(props: SettingPanelProps) {
   const { mode = 'lore', projectId, tellers = EMPTY_TELLERS, storyDirectors = EMPTY_STORY_DIRECTORS, imagePresets = EMPTY_IMAGE_PRESETS, onTellersChange, onStoryDirectorsChange, onImagePresetsChange, embedded = false, toolNavigationIntent } = props
   if (mode === 'teller') {
-    return <PresetSettingsPanel projectId={projectId} tellers={tellers} storyDirectors={storyDirectors} imagePresets={imagePresets} onTellersChange={onTellersChange} onStoryDirectorsChange={onStoryDirectorsChange} onImagePresetsChange={onImagePresetsChange} embedded={embedded} toolNavigationIntent={toolNavigationIntent} />
+    return (
+      <Suspense fallback={<LoadingState label="" className="h-full min-h-0" />}>
+        <LazyPresetSettingsPanel projectId={projectId} tellers={tellers} storyDirectors={storyDirectors} imagePresets={imagePresets} onTellersChange={onTellersChange} onStoryDirectorsChange={onStoryDirectorsChange} onImagePresetsChange={onImagePresetsChange} embedded={embedded} toolNavigationIntent={toolNavigationIntent} />
+      </Suspense>
+    )
   }
   return <LoreSettingPanel {...props} mode={mode} refreshSignal={props.refreshSignal ?? 0} embedded={embedded} />
 }
@@ -164,11 +169,11 @@ function useRebasedProjectFile<T>({ projectId, path, legacyPath, active, emptyVa
   return { value, setValue, autosave }
 }
 
-function LoreSettingPanel({
-  mode: activeMode, projectId, documentReview, documentReviewNavigationIntent, refreshSignal, embedded, onFlushHandlerChange, toolNavigationIntent,
+export function LoreSettingPanel({
+  mode: activeMode, projectId, documentReview, documentReviewNavigationIntent, refreshSignal = 0, embedded = false, onFlushHandlerChange, toolNavigationIntent,
 }: {
   mode: Exclude<SettingPanelMode, 'teller'>; projectId: string; documentReview?: DocumentReviewController
-  documentReviewNavigationIntent?: DocumentReviewNavigationIntent | null; refreshSignal: number; embedded: boolean
+  documentReviewNavigationIntent?: DocumentReviewNavigationIntent | null; refreshSignal?: number; embedded?: boolean
   onFlushHandlerChange?: (handler: (() => Promise<boolean>) | null) => void; toolNavigationIntent?: ToolNavigationIntent | null
 }) {
   const { t } = useTranslation()
@@ -199,10 +204,14 @@ function LoreSettingPanel({
     return target?.kind === 'lore_item' ? target.id : ''
   }, [documentReview, documentReviewNavigationIntent])
   const selectedLoreBaseline = useMemo<LoreAutosaveDraft | null>(() => { const i = items.find((e) => e.id === activeId); return i ? loreAutosaveDraft(i) : null }, [activeId, items])
-  const residentLoreBytes = useMemo(() => {
-    const persisted = items.filter((i) => i.id !== draft?.id && i.enabled !== false && i.load_mode === 'resident').reduce((s, i) => s + UTF8_ENCODER.encode((i.content || '').trim()).length, 0)
-    return draft?.enabled === false || draft?.load_mode !== 'resident' ? persisted : persisted + UTF8_ENCODER.encode((draft.content || '').trim()).length
-  }, [draft, items])
+  const persistedResidentLoreBytes = useMemo(
+    () => items.filter((i) => i.id !== draft?.id && i.enabled !== false && i.load_mode === 'resident').reduce((s, i) => s + UTF8_ENCODER.encode((i.content || '').trim()).length, 0),
+    [draft?.id, items],
+  )
+  const residentLoreBytes = useMemo(
+    () => (draft?.enabled === false || draft?.load_mode !== 'resident' ? persistedResidentLoreBytes : persistedResidentLoreBytes + UTF8_ENCODER.encode((draft.content || '').trim()).length),
+    [draft?.content, draft?.enabled, draft?.load_mode, persistedResidentLoreBytes],
+  )
 
   const loreAutosaveDraftValue = useMemo<LoreAutosaveDraft | null>(() => (draft ? { ...draft, tag_draft: tagDraft } : null), [draft, tagDraft])
   const loreAutosave = useAutoSave<LoreAutosaveDraft, LoreItemInput, LoreItem>({

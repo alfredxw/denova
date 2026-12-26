@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -22,6 +22,9 @@ export function GameDefaultsDialog({ defaults, projectID: initialProjectID = '',
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
+  const defaultsKey = JSON.stringify(defaults)
+  const defaultsRef = useRef(defaults)
+  defaultsRef.current = defaults
 
   useEffect(() => {
     if (initialProjectID) return
@@ -32,6 +35,7 @@ export function GameDefaultsDialog({ defaults, projectID: initialProjectID = '',
 
   useEffect(() => {
     if (!projectID) return
+    const currentDefaults = defaultsRef.current
     let alive = true
     setLoaded(undefined); setError('')
     void Promise.all([refreshProjectSettings(projectID), getProjectLoreItems(projectID), getInteractiveTellers(), getImagePresets(), getGamePlanningTemplates(), getActorStates(), getRuleSystems(), getEventPackages()])
@@ -56,14 +60,14 @@ export function GameDefaultsDialog({ defaults, projectID: initialProjectID = '',
           return { name: ids.length ? found.map((i) => i?.name || t('gameDefaults.unavailable')).join(' · ') : t('gameDefaults.none'), available: found.every(Boolean) }
         }
         const cur = settings.workspace?.game_creation_defaults
-        const options = gameDefaultFields.filter((f) => defaults[f] !== undefined).map((field) => ({
-          field, ...describe(defaults, field), previous: cur?.[field] !== undefined ? describe(cur, field).name : undefined,
+        const options = gameDefaultFields.filter((f) => currentDefaults[f] !== undefined).map((field) => ({
+          field, ...describe(currentDefaults, field), previous: cur?.[field] !== undefined ? describe(cur, field).name : undefined,
         }))
         setLoaded({ projectID, settings, options })
         setSelected(options.filter((o) => o.available && o.previous === undefined).map((o) => o.field))
       }).catch((e) => { console.error('[game-defaults] failed to load resource choices', e); if (alive) setError(t('gameDefaults.loadFailed')) })
     return () => { alive = false }
-  }, [defaults, projectID, reload, t])
+  }, [defaultsKey, projectID, reload, t])
 
   const save = async (clear = false) => {
     if (loaded?.projectID !== projectID) return

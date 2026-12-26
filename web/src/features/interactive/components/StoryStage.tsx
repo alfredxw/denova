@@ -87,7 +87,7 @@ export function StoryStage({
   onRequestLoreInit?: () => void; onOpenDirectorConfig?: () => void; onToggleDirectorPanel?: () => void
   onRequestCreateBranch?: (source: BranchCreationSource) => void; onStateDisplayPreferenceChange?: (value: StoryStateDisplayPreference) => void
   onTurnPersisted?: (event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => Snapshot | void
-  onDone: (options?: { silent?: boolean }) => void | Promise<Snapshot | void>
+  onDone: (options?: { silent?: boolean; includeBranches?: boolean }) => void | Promise<Snapshot | void>
 }) {
   const navigation = useToolNavigation(), { t } = useTranslation(), gameStories = useGameStories()
   const [localCreating, setLocalCreating] = useState(false)
@@ -168,6 +168,7 @@ export function StoryStage({
   const runtime = useStoryStageRuntime({
     stageKey, storyId, branchId, input, editingTurnId: editingTurn?.id, styleScenes, streaming, branchTerminal,
     blocked: !approvalReady || (streaming && !supportsRuntimeOperation(conversationConfig.snapshot, 'queue')),
+    autoImageEnabled: imageConfigured && story?.image_settings?.mode === 'interval',
     stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted: speech.stop,
     onTurnPersisted: (ev, opts) => { speech.onPersisted(ev, opts); const applied = onTurnPersisted(ev, opts); return followLatestRef.current ? applied : undefined },
     onDone,
@@ -219,14 +220,6 @@ export function StoryStage({
     if (!messageScroller || typeof ResizeObserver === 'undefined') return
     const obs = new ResizeObserver(sync); obs.observe(messageScroller); return () => obs.disconnect()
   }, [messageScroller])
-  useLayoutEffect(() => {
-    const el = inputFloatRef.current
-    if (!el) return
-    const sync = () => setInputFloatHeight((c) => { const n = Math.ceil(el.getBoundingClientRect().height); return c === n ? c : n })
-    sync()
-    if (typeof ResizeObserver === 'undefined') return
-    const obs = new ResizeObserver(sync); obs.observe(el); return () => obs.disconnect()
-  }, [editingTurn, hotChoices.length, input, showHotChoices, rt.queue.length])
 
   useEffect(() => {
     if (!pendingOpeningStoryId || pendingOpeningStoryId !== storyId || snapshot?.story_id !== storyId || snapshotLoading || streaming || !approvalReady) return
@@ -274,6 +267,14 @@ export function StoryStage({
   const waitingToStartOpening = Boolean(pendingOpeningStoryId) && pendingOpeningStoryId === storyId
   const openingRuntimeActive = streaming || Boolean(rt.operationId || rt.pendingInterruptionId || rt.recoveryPaused || rt.queue.length || stageRun.retryMessage || liveMessages.length)
   const storySetupVisible = creatingStory || (!waitingToStartOpening && !snapshotLoading && committedTurnCount === 0 && !openingRuntimeActive)
+  useLayoutEffect(() => {
+    const el = inputFloatRef.current
+    if (!el) return
+    const sync = () => setInputFloatHeight((c) => { const n = Math.ceil(el.getBoundingClientRect().height); return c === n ? c : n })
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const obs = new ResizeObserver(sync); obs.observe(el); return () => obs.disconnect()
+  }, [storySetupVisible])
   const presentationTurn = streaming ? snapshot?.current_turn : turnsById.get(activeTurnAnchorId) ?? displaySnapshot?.current_turn
   const presentation = visibleStoryPresentation(presentationTurn?.turn_result?.presentation, story?.presentation_settings)
   const hasStageArtwork = !storySetupVisible && Boolean(presentation.background || presentation.characters?.length)
@@ -308,6 +309,12 @@ export function StoryStage({
   const sendBlocked = streaming && !supportsRuntimeOperation(conversationConfig.snapshot, 'queue')
   const resumeAvailable = Boolean(rt.pendingInterruptionId) && !editingTurn
   const stopAction = rt.recoveryPaused || rt.connection !== 'connected' || !supportsRuntimeOperation(conversationConfig.snapshot, 'pause') ? runtime.stop : runtime.suspend
+  const knownSkills = useMemo(() => skillCommands.map((s) => s.name), [skillCommands])
+  const knownStyleScenes = useMemo(() => uniqueStrings([...styleSceneSuggestions, ...styleScenes]), [styleSceneSuggestions, styleScenes])
+  const externalStyleTokens = useMemo<ComposerTokenSpec[]>(() => styleScenes.map((scene) => ({ kind: 'style', value: scene, label: scene })), [styleScenes])
+  const canMutateMessage = useCallback((view: AgentMessageView) => !view.metadata.turn_id || !latestTurnID || view.metadata.turn_id === latestTurnID, [latestTurnID])
+  const handleOpenSubAgent = useCallback((view: AgentMessageView) => { const key = agentSubAgentSessionKey(view); if (key) setActiveSubAgentKey(key) }, [])
+  const handleOpenLore = useMemo(() => (navigation ? (id: string) => navigation.open({ kind: 'lore_item', id }) : undefined), [navigation])
 
   return (
     <ThemeOverrideContext value={stagePreferences.theme}>
@@ -354,6 +361,7 @@ export function StoryStage({
               ) : (
                 <LoreLensContext.Provider value={loreMatcher}>
                   <MessageList
+                    visible={active}
                     projectId={projectId} attachmentScope={storyId ? { kind: 'story', id: storyId } : undefined} messages={agentMessages}
                     onResolveAsk={async (view, action) => {
                       const askID = agentViewAskID(view), res = await resolveInteractiveAsk(storyId, branchId, askID, action), prev = agentViewAskInteraction(view)
@@ -377,7 +385,7 @@ export function StoryStage({
                       />
                     ) : undefined}
                     messageStyle={stageTextStyle} collapseTraceGroups turnScrollRequest={turnScrollRequest} onVisibleTurnAnchorChange={setActiveTurnAnchorId}
-                    canMutateMessage={(view) => !view.metadata.turn_id || !latestTurnID || view.metadata.turn_id === latestTurnID}
+                    canMutateMessage={canMutateMessage}
                     onEditMessage={(view) => {
                       const id = view.metadata.turn_id
                       if (!id || streaming) return
@@ -413,13 +421,13 @@ export function StoryStage({
                     onReadAloud={speech.configured ? (view) => { const turn = turnsById.get(view.metadata.turn_id || ''); if (turn) speech.read(turn) } : undefined}
                     onGenerateInteractiveImage={imageConfigured ? (view) => { void runtime.generateImageForTurn(view.metadata.turn_id || '', 'manual', true) } : undefined}
                     generatingInteractiveImageTurnId={runtime.generatingTurnId || undefined}
-                    onOpenSubAgentSession={(view) => { const key = agentSubAgentSessionKey(view); if (key) setActiveSubAgentKey(key) }}
+                    onOpenSubAgentSession={handleOpenSubAgent}
                     activeRunId={rt.operationId} activeSubAgentSessionKey={activeSubAgentKey}
                   />
                 </LoreLensContext.Provider>
               )}
               {loreLensPrefs.loreLensEnabled && !storySetupVisible && loreItems.length > 0 && (
-                <LoreLensOverlay containerRef={stageNarrativeRef} projectId={projectId} items={loreItems} enabled editable={false} onOpenItem={navigation ? (id) => navigation.open({ kind: 'lore_item', id }) : undefined} getActorSummary={getLoreActorSummary} />
+                <LoreLensOverlay containerRef={stageNarrativeRef} projectId={projectId} items={loreItems} enabled={active} editable={false} onOpenItem={handleOpenLore} getActorSummary={getLoreActorSummary} />
               )}
               {activeSubAgentKey && (
                 <div className="absolute inset-y-0 right-0 z-30 w-[min(420px,92vw)] border-l border-[var(--nova-border)] shadow-[var(--nova-shadow)]">
@@ -485,8 +493,8 @@ export function StoryStage({
                             }
                             return false
                           }}
-                          knownSkills={skillCommands.map((s) => s.name)} knownStyleScenes={uniqueStrings([...styleSceneSuggestions, ...styleScenes])}
-                          externalTokens={styleScenes.map((scene) => ({ kind: 'style', value: scene, label: scene }))}
+                          knownSkills={knownSkills} knownStyleScenes={knownStyleScenes}
+                          externalTokens={externalStyleTokens}
                           rows={1} minRows={1} maxRows={isMobile ? 5 : 10} style={INPUT_TEXT_STYLE} disabled={branchTerminal}
                           inputMode="text" enterKeyHint={isMobile ? 'enter' : 'send'} autoCapitalize="sentences"
                           className="nova-agent-composer-textarea nova-agent-token-input min-h-[42px] resize-none border-0 bg-transparent px-1 py-[9px] text-sm leading-6 text-[var(--nova-text)] shadow-none placeholder:text-[var(--nova-text-faint)] focus-visible:border-transparent focus-visible:ring-0"
