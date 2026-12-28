@@ -18,7 +18,7 @@ const run = (command, args, env = process.env) => execFileSync(command, args, { 
 let frontend = process.env.DENOVA_RELEASE_FRONTEND_DIR
 if (!frontend) {
   // npm_execpath is the actual pnpm JS entry on Windows as well as POSIX.
-  run(process.execPath, [process.env.npm_execpath, '--dir', 'web', 'build'])
+  run(process.execPath, [process.env.npm_execpath, '--dir', 'web', 'build'], { ...process.env, NODE_ENV: 'production' })
   frontend = path.join(root, 'web/dist')
 }
 if (!readFileSync(path.join(frontend, 'index.html')).length) throw new Error('Missing frontend build')

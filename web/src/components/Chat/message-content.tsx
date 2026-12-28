@@ -1,6 +1,5 @@
-import { Children, Fragment, cloneElement, isValidElement, memo, useEffect, useMemo, type ReactNode } from 'react'
+import { Children, Fragment, cloneElement, createContext, isValidElement, memo, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { cjk } from '@streamdown/cjk'
-import { math } from '@streamdown/math'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { Streamdown, defaultRehypePlugins, type Components as StreamdownComponents, type ControlsConfig, type StreamdownTranslations } from 'streamdown'
 import { useTranslation } from 'react-i18next'
@@ -15,14 +14,63 @@ import { isWorkspaceImagePath } from '@/lib/workspace-file-kind'
 import { useVirtualizedMessageState } from './VirtualizedMessageState'
 import { useAgentTraceDisplay } from './agent-trace-display'
 
-const MARKDOWN_PLUGINS_PROSE = { cjk }
-const MARKDOWN_PLUGINS_MATH = { cjk, math }
+type StreamdownPlugins = NonNullable<React.ComponentProps<typeof Streamdown>['plugins']>
+
+const MARKDOWN_PLUGINS_PROSE: StreamdownPlugins = { cjk }
 const MATH_DELIMITER_RE = /\$\$|\$[^$\s]|\\\[|\\\(/
-let katexStylesLoaded = false
+let cachedMathPlugins: StreamdownPlugins | null = null
+let mathPluginsPromise: Promise<StreamdownPlugins> | null = null
+
+function loadMathPlugins(): Promise<StreamdownPlugins> {
+  if (cachedMathPlugins) return Promise.resolve(cachedMathPlugins)
+  if (!mathPluginsPromise) {
+    mathPluginsPromise = Promise.all([
+      import('@streamdown/math'),
+      import('katex/dist/katex.min.css'),
+    ]).then(([mathMod]) => {
+      cachedMathPlugins = { cjk, math: mathMod.math }
+      return cachedMathPlugins
+    })
+  }
+  return mathPluginsPromise
+}
+
 const MARKDOWN_CONTROLS = { code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: true }, image: false, mermaid: false } satisfies ControlsConfig
 // Keep Streamdown's HTML sanitization without URL hardening so bare workspace image paths resolve cleanly.
 const MARKDOWN_REHYPE = [defaultRehypePlugins.raw, defaultRehypePlugins.sanitize]
 const PROSE_TAGS = ['p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'] as const
+
+interface MarkdownRenderContextValue {
+  highlightDialogue: boolean
+  loreMatcher: LoreEntityMatcher | null
+  projectId: string
+}
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
+  highlightDialogue: false,
+  loreMatcher: null,
+  projectId: '',
+})
+
+// Stable module-level component wrappers keep element identities constant when
+// streaming ends and loreMatcher activates, avoiding DOM/image remount flicker.
+function ChatMarkdownImageFromContext(props: ChatMarkdownImageProps) {
+  const { projectId } = useContext(MarkdownRenderContext)
+  return <ChatMarkdownImage {...props} projectId={projectId} />
+}
+
+const STATIC_STREAMDOWN_COMPONENTS: StreamdownComponents = {
+  a: ChatMarkdownLink,
+  img: ChatMarkdownImageFromContext,
+  ...Object.fromEntries(PROSE_TAGS.map((Tag) => [
+    Tag,
+    function MarkdownProseTag({ children }: { children?: ReactNode }) {
+      const { highlightDialogue, loreMatcher } = useContext(MarkdownRenderContext)
+      if (!highlightDialogue && !loreMatcher) return <Tag>{children}</Tag>
+      return <Tag>{decorateProseNodes(children, highlightDialogue, loreMatcher, loreMatcher ? new Set<string>() : undefined)}</Tag>
+    },
+  ])),
+} as StreamdownComponents
 
 interface ChatMarkdownImageProps { src?: string; alt?: string; title?: string; projectId?: string }
 
@@ -64,13 +112,10 @@ export const MarkdownContent = memo(function MarkdownContent({ content, highligh
   const { t } = useTranslation()
   const contextLoreMatcher = useLoreLensMatcher()
   const loreMatcher = !streaming && contextLoreMatcher?.hasTerms ? contextLoreMatcher : null
-  const components = useMemo(() => ({
-    a: ChatMarkdownLink,
-    ...(highlightDialogue || loreMatcher ? Object.fromEntries(PROSE_TAGS.map((Tag) => [
-      Tag, ({ children }: { children?: ReactNode }) => <Tag>{decorateProseNodes(children, highlightDialogue, loreMatcher, loreMatcher ? new Set<string>() : undefined)}</Tag>,
-    ])) : {}),
-    img: (props: ChatMarkdownImageProps) => <ChatMarkdownImage {...props} projectId={projectId} />,
-  }) as StreamdownComponents, [highlightDialogue, loreMatcher, projectId])
+  const renderContext = useMemo<MarkdownRenderContextValue>(
+    () => ({ highlightDialogue, loreMatcher, projectId }),
+    [highlightDialogue, loreMatcher, projectId],
+  )
   const translations = useMemo<Partial<StreamdownTranslations>>(() => ({
     copied: t('chat.action.copyMessageDone'), copyCode: t('chat.markdown.copyCode'), copyTable: t('chat.markdown.copyTable'),
     copyTableAsCsv: t('chat.markdown.copyTableAsCsv'), copyTableAsMarkdown: t('chat.markdown.copyTableAsMarkdown'),
@@ -78,21 +123,25 @@ export const MarkdownContent = memo(function MarkdownContent({ content, highligh
   }), [t])
 
   const hasMath = MATH_DELIMITER_RE.test(content)
+  const [mathPlugins, setMathPlugins] = useState<StreamdownPlugins | null>(() => cachedMathPlugins)
   useEffect(() => {
-    if (!hasMath || katexStylesLoaded) return
-    katexStylesLoaded = true
-    void import('katex/dist/katex.min.css')
-  }, [hasMath])
-  const plugins = hasMath ? MARKDOWN_PLUGINS_MATH : MARKDOWN_PLUGINS_PROSE
+    if (!hasMath || mathPlugins) return
+    let active = true
+    void loadMathPlugins().then((loaded) => { if (active) setMathPlugins(loaded) })
+    return () => { active = false }
+  }, [hasMath, mathPlugins])
+  const plugins = hasMath && mathPlugins ? mathPlugins : MARKDOWN_PLUGINS_PROSE
 
   return (
-    <Streamdown
-      animated={streaming && animateWords} className="nova-streamdown min-w-0 space-y-2"
-      components={components} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode={streaming ? 'streaming' : 'static'}
-      plugins={plugins} rehypePlugins={MARKDOWN_REHYPE} tableMaxHeight={0} translations={translations}
-    >
-      {content}
-    </Streamdown>
+    <MarkdownRenderContext.Provider value={renderContext}>
+      <Streamdown
+        animated={streaming && animateWords} className="nova-streamdown min-w-0 space-y-2"
+        components={STATIC_STREAMDOWN_COMPONENTS} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode={streaming ? 'streaming' : 'static'}
+        plugins={plugins} rehypePlugins={MARKDOWN_REHYPE} tableMaxHeight={0} translations={translations}
+      >
+        {content}
+      </Streamdown>
+    </MarkdownRenderContext.Provider>
   )
 })
 

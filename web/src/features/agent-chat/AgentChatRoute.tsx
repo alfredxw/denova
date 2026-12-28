@@ -15,6 +15,7 @@ const LoreWorkspaceTab = lazy(() => import('@/features/lore/LoreWorkspaceTab').t
 const VersionPanel = lazy(() => import('@/components/Versions/VersionPanel').then((m) => ({ default: m.VersionPanel })))
 
 export interface AgentChatRouteProps {
+  visible?: boolean
   projectId: string; novaDir: string; composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
   autoSaveEnabled?: boolean; autoSaveDelayMs?: number; readingTypography: ReadingTypographySettings
   onBeforeCreateBook: () => Promise<boolean>; onBookCreated: (workspace: string) => void | Promise<void>; onBooksChange: () => void | Promise<void>
@@ -24,7 +25,7 @@ export interface AgentChatRouteProps {
 
 /** Composes AgentChat project pages from the same focused workspaces used by Writing. */
 export const AgentChatRoute = memo(function AgentChatRoute({
-  projectId: foregroundProjectId, novaDir, composerSettings, tellers, imagePresets,
+  visible = true, projectId: foregroundProjectId, novaDir, composerSettings, tellers, imagePresets,
   autoSaveEnabled = true, autoSaveDelayMs = 1200, readingTypography,
   onBeforeCreateBook, onBookCreated, onBooksChange, onFlushHandlerChange, onWorkspaceChanged,
 }: AgentChatRouteProps) {
@@ -63,6 +64,7 @@ export const AgentChatRoute = memo(function AgentChatRoute({
 
   return (
     <AgentChatView
+      visible={visible}
       composerSettings={composerSettings} tellers={tellers} imagePresets={imagePresets} novaDir={novaDir}
       autoSaveEnabled={autoSaveEnabled} autoSaveDelayMs={autoSaveDelayMs} renderPage={renderPage} renderReview={renderReview}
       onFlushHandlerChange={onFlushHandlerChange} onBeforeCreateBook={onBeforeCreateBook} onBookCreated={onBookCreated} onBooksChange={onBooksChange}

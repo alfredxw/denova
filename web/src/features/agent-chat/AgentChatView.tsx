@@ -19,7 +19,7 @@ import { useIsMobile } from '@/hooks/useIsMobile'
 import { useProjectFileEvents } from '@/hooks/useProjectFileEvents'
 import { toast } from '@/lib/toast'
 import { AgentChatConversationTab, type AgentChatConversationState } from './AgentChatConversationTab'
-import { publishConversationState, useConversationState } from './conversation-state-store'
+import { clearConversationState, publishConversationState, useConversationState } from './conversation-state-store'
 import { AgentChatAddProjectDialog, AgentChatSessionHistoryDialog, RenameDialog } from './AgentChatDialogs'
 import { AgentChatActivitySidebar, AgentChatSidebarToggle, type AgentChatActivitySidebarProps } from './AgentChatSidebar'
 import { AgentChatProjectGroup, AgentChatTabDragContext, DESKTOP_SECONDARY_PANE_CONTROLS, type AgentChatPaneControls } from './AgentChatTabBar'
@@ -39,6 +39,7 @@ const oppositeOfConversationGroup = (s: AgentChatProjectTabState): AgentChatGrou
   AGENT_CHAT_GROUP_IDS.find((g) => s.tabs.find((t) => t.id === s.activeTabIds[g])?.kind === 'agent') === 'primary' ? 'secondary' : 'primary'
 
 interface AgentChatViewProps {
+  visible?: boolean
   composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
   novaDir?: string; autoSaveEnabled?: boolean; autoSaveDelayMs?: number
   renderPage: (projectId: string, workspace: string, pageId: AgentChatPageId, context: AgentChatPageRenderContext) => ReactNode
@@ -54,10 +55,10 @@ type ModalState =
 
 /** User-level AgentChat workspace with per-project persisted tab layouts and independent runtimes. */
 export function AgentChatView(props: AgentChatViewProps) {
-  const { composerSettings, tellers, imagePresets, novaDir = '', autoSaveEnabled = true, autoSaveDelayMs = 1200, renderPage, renderReview, onBeforeCreateBook, onBookCreated, onBooksChange, onWorkspaceChanged } = props
+  const { visible = true, composerSettings, tellers, imagePresets, novaDir = '', autoSaveEnabled = true, autoSaveDelayMs = 1200, renderPage, renderReview, onBeforeCreateBook, onBookCreated, onBooksChange, onWorkspaceChanged } = props
   const isPhone = useIsMobile()
   const { t } = useTranslation()
-  const wb = useAgentChatWorkbench(props.onFlushHandlerChange)
+  const wb = useAgentChatWorkbench(props.onFlushHandlerChange, visible)
 
   const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null)
   const [toolNavByProject, setToolNavByProject] = useState<Record<string, ToolNavigationIntent>>({})
@@ -287,6 +288,11 @@ function TabContent({ tab, project, state, group, active, mobileControls, host }
   const dev = useProjectDevelopment(tab.projectId, tab.kind === 'agent' && active)
   const messageTransform = useCallback((msg: string) => (dev.source ? buildDevelopmentMessage(msg, dev.source, dev.feedback) : msg), [dev.source, dev.feedback])
   useEffect(() => { if (active && tab.kind === 'agent' && !tab.draft) writeAgentChatActiveSession(tab.projectId, tab.sessionId) }, [active, tab])
+  useEffect(() => {
+    if (tab.kind !== 'agent') return
+    const key = tabKey(tab.projectId, tab.id)
+    return () => clearConversationState(key)
+  }, [tab.id, tab.kind, tab.projectId])
 
   const docReview = useDocumentReview({ projectId: project.type === 'book' && (tab.kind === 'agent' || tab.kind === 'page') ? tab.projectId : '', agentVisible: true, onShowAgent: noop })
   const docReviewController = useMemo(() => ({ comments: docReview.visibleComments, onCreate: docReview.addComment, onUpdate: docReview.editComment, onDelete: docReview.removeComment }), [docReview.addComment, docReview.editComment, docReview.removeComment, docReview.visibleComments])

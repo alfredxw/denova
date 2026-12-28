@@ -60,7 +60,7 @@ export function SharedWorkbenchRoutes({
     ['trajectory', <TrajectoryPage />, true],
     ['statistics', <StatisticsPage visible={route === 'statistics'} />, true],
     ['settings', <SettingsView visible={route === 'settings'} />, true],
-    ['agentchat', <AgentChatRoute {...agentChatProps} />, true, agentChatRetentionKey],
+    ['agentchat', <AgentChatRoute {...agentChatProps} visible={route === 'agentchat'} />, true, agentChatRetentionKey],
   ]
 
   return (

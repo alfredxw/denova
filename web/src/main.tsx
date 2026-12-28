@@ -16,6 +16,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AgentApprovalProvider } from '@/features/agent-approval/AgentApprovalProvider'
 import { RemoteAccessGate } from '@/features/remote-access/RemoteAccessGate'
+import { remoteAccessQuery } from '@/features/remote-access/api'
 import { fetchSettings } from '@/features/settings/api'
 import { applyFontSettings, fontSettingsFromEffective } from '@/features/settings/font-variables'
 import { queryClient } from '@/lib/query-client'
@@ -33,6 +34,10 @@ if (!root) {
   recordRuntimeLog({ type: 'startup', message: 'Frontend bootstrap failed', reason: 'Missing root element' })
   throw new Error('Root element not found')
 }
+
+// Start authentication status probe in parallel with locale & App chunk loading
+// so cold boot avoids waiting for locale JS before discovering auth state.
+void queryClient.prefetchQuery(remoteAccessQuery)
 
 void ensureLocaleLoaded(getResolvedLocale())
   .catch((error) => console.error('[startup] Failed to load initial locale catalog', error))

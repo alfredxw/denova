@@ -43,12 +43,12 @@ const renderRows = (item: AgentChatListItem | AgentChatListItem[], active: boole
 }
 
 describe('MessageItem streaming Markdown & thinking', () => {
-  it('renders animated Markdown, math, CJK emphasis, links, images, and Streamdown controls', () => {
+  it('renders animated Markdown, math, CJK emphasis, links, images, and Streamdown controls', async () => {
     const content = '# 实时标题\n\n**该强调应正确包含句号。**后文继续。\n\n$$\nx^2 + y^2 = z^2\n$$'
     const { container, rerender } = render(<MessageItem message={{ role: 'assistant', content, streaming: true }} />)
     expect(screen.getByRole('heading', { name: '实时标题' })).toBeInTheDocument()
     expect(container.querySelector('[data-streamdown="strong"]')).toHaveTextContent('该强调应正确包含句号。')
-    expect(container.querySelector('.katex-display')).toBeInTheDocument()
+    await waitFor(() => expect(container.querySelector('.katex-display')).toBeInTheDocument())
     expect(container.querySelector('[data-sd-animate]')).toBeInTheDocument()
 
     rerender(<>
@@ -72,12 +72,12 @@ describe('MessageItem streaming Markdown & thinking', () => {
     expect(screen.queryByTitle(/下载|download/i)).not.toBeInTheDocument()
   })
 
-  it('renders streaming thinking as Markdown and respects motion intensity', () => {
+  it('renders streaming thinking as Markdown and respects motion intensity', async () => {
     const content = '**正在分析。**\n\n$$\nx^2 + y^2 = z^2\n$$\n\n![分析图](assets/image/generated/analysis.png)'
     const { container, rerender } = render(<NovaMotionProvider intensity="system"><MessageItem projectId="project-thinking" message={{ role: 'thinking', content, streaming: true }} /></NovaMotionProvider>)
     fireEvent.click(screen.getByRole('button', { name: '展开思考' }))
     expect(container.querySelector('[data-streamdown="strong"]')).toHaveTextContent('正在分析。')
-    expect(container.querySelector('.katex-display')).toBeInTheDocument()
+    await waitFor(() => expect(container.querySelector('.katex-display')).toBeInTheDocument())
     expect(container.querySelector('[data-sd-animate]')).not.toBeInTheDocument()
     expect(container.querySelector('img[alt="分析图"]')).toHaveAttribute('src', '/api/projects/project-thinking/files/asset?path=assets%2Fimage%2Fgenerated%2Fanalysis.png')
 

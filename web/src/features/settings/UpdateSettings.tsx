@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, type ComponentType } from 'react'
 import { ChevronDown, Download, ExternalLink, Loader2, RefreshCw, Upload } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { APP_VERSION } from '@/app-version'
@@ -10,7 +10,7 @@ import { UpdateNotesDialog, UpdateNotesView } from '@/features/updates/UpdateNot
 import { desktopBridge } from '@/lib/desktop'
 import { errorMessage } from '@/lib/error-diagnostics'
 import { applyUpdate, checkForUpdate, getUpdateStatus, installUpdateStream, uploadUpdate } from './api'
-import { FieldRow } from './settings-primitives'
+import { FieldRow, SettingsPageVisibility } from './settings-primitives'
 import type { CompletedUpdate, UpdateCheckResult, UpdateInstallProgress, UpdateInstallResult } from './types'
 import { notifyUpdateCheckResult } from './update-events'
 import { scheduleFrontendReloadAfterUpdate } from './update-reload'
@@ -59,6 +59,7 @@ function DesktopUpdates() {
 
 export function useUpdateSettings() {
   const { t } = useTranslation()
+  const pageVisible = useContext(SettingsPageVisibility)
   const [state, setState] = useState<UpdateState>(() => ({ status: null, completedUpdate: null, installResult: null, installProgress: null, operation: 'checking', updateError: null, backgroundError: null, activeWork: false, distribution: desktopBridge() ? 'desktop' : 'web' }))
   const patch = useCallback((p: Partial<UpdateState> | ((s: UpdateState) => Partial<UpdateState>)) => setState(cur => ({ ...cur, ...(typeof p === 'function' ? p(cur) : p) })), [])
   const reqActive = useRef(false), restartTarget = useRef<{ id: string; monitoring: boolean } | null>(null), cancelReload = useRef<(() => void) | undefined>(undefined)
@@ -75,27 +76,63 @@ export function useUpdateSettings() {
     })
   }, [patch, t])
 
-  const syncStatus = useCallback(async (signal?: AbortSignal) => {
+  const syncStatus = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
     const s = await getUpdateStatus(AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]))
-    if (signal?.aborted || (signal && (reqActive.current || restartTarget.current?.monitoring))) return
+    if (signal?.aborted || (signal && (reqActive.current || restartTarget.current?.monitoring))) return false
+    const nextOp: UpdateOperation = s.restart_waiting ? 'waiting' : s.operation === 'downloading' ? 'installing' : s.operation || 'idle'
     patch({
       activeWork: Boolean(s.busy), distribution: s.distribution || 'web', completedUpdate: s.completed_update ?? null,
-      operation: s.restart_waiting ? 'waiting' : s.operation === 'downloading' ? 'installing' : s.operation || 'idle',
+      operation: nextOp,
       backgroundError: s.phase === 'failed' ? t('settings.updates.failed', { path: s.log_path || '' }) : s.operation_error ? t('settings.updates.backgroundFailed', { detail: s.operation_error }) : null,
       installResult: s.phase === 'staged' ? { previous_version: s.current_version, installed_version: s.version!, installed: false, staged: true, apply_ready: true, restart_required: true, apply_log_path: s.log_path } : null,
       ...(s.check ? { status: s.check } : {}), ...(s.progress ? { installProgress: s.progress } : {}),
     })
     if (RESTARTING_PHASES.has(s.phase) && s.id && s.version) monitorRestart({ id: s.id, version: s.version })
+    return Boolean(s.busy || s.restart_waiting || nextOp !== 'idle')
   }, [monitorRestart, patch, t])
 
+  // Only poll /api/update/status while the Settings view is visible; stop once settled and idle.
   useEffect(() => {
-    const c = new AbortController(); let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
-      if (!reqActive.current && !restartTarget.current?.monitoring) { try { await syncStatus(c.signal) } catch (e) { if (!c.signal.aborted) patch({ operation: 'idle', backgroundError: (e as Error).message }) } }
-      if (!c.signal.aborted) timer = setTimeout(() => void poll(), 2000)
+    if (!pageVisible) return
+    const c = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = (delayMs: number) => {
+      clearTimeout(timer)
+      if (!c.signal.aborted && document.visibilityState === 'visible') {
+        timer = setTimeout(() => void poll(), delayMs)
+      }
     }
-    void poll(); return () => { c.abort(); clearTimeout(timer); cancelReload.current?.(); restartTarget.current = null }
-  }, [patch, syncStatus])
+    const poll = async () => {
+      let keepPolling = false
+      if (!reqActive.current && !restartTarget.current?.monitoring) {
+        try {
+          const busy = await syncStatus(c.signal)
+          keepPolling = busy || restartTarget.current !== null
+        } catch (e) {
+          if (!c.signal.aborted) {
+            patch({ operation: 'idle', backgroundError: (e as Error).message })
+            keepPolling = true
+          }
+        }
+      } else if (restartTarget.current !== null) {
+        keepPolling = true
+      }
+      if (!c.signal.aborted && keepPolling) schedule(2000)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void poll()
+      else clearTimeout(timer)
+    }
+    void poll()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      c.abort()
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      cancelReload.current?.()
+      restartTarget.current = null
+    }
+  }, [pageVisible, patch, syncStatus])
 
   const runAction = useCallback(async (op: UpdateOperation, reset: Partial<UpdateState>, fn: () => Promise<void>, recover = true) => {
     reqActive.current = true; patch({ operation: op, updateError: null, ...reset })

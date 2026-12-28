@@ -15,8 +15,8 @@ const imageDoc = (projectId: string, path: string, revision = ''): ProjectFileDo
   project_id: projectId, path, revision, kind: 'image', mime_type: 'application/octet-stream', size: 0, editable: false,
 })
 
-const WAKEUP_REFRESH_COOLDOWN_MS = 10_000
-const TAB_REVALIDATE_COOLDOWN_MS = 5_000
+const WAKEUP_REFRESH_COOLDOWN_MS = 30_000
+const TAB_REVALIDATE_COOLDOWN_MS = 10_000
 const SELF_SAVE_ECHO_WINDOW_MS = 1_500
 
 /** Workspace directory tree, document cache, save, and file-event synchronization hook. */
@@ -222,8 +222,8 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
       if (now - r.lastWakeupAt < WAKEUP_REFRESH_COOLDOWN_MS) return
       r.lastWakeupAt = now
       const pid = r.projectId
-      const openFiles = pid ? [...r.fileDocuments.keys()].map((p) => refreshSelectedFile(pid, p)) : []
-      inFlight = Promise.all([fetchBookSnapshot({ showLoading: false, clearOnError: false }), ...openFiles]).then(() => undefined).finally(() => { inFlight = null })
+      const activeFile = pid && r.selectedFile && r.fileDocuments.has(r.selectedFile) ? [refreshSelectedFile(pid, r.selectedFile)] : []
+      inFlight = Promise.all([fetchBookSnapshot({ showLoading: false, clearOnError: false }), ...activeFile]).then(() => undefined).finally(() => { inFlight = null })
     }
     const onVis = () => { if (document.visibilityState === 'visible') wakeup() }
     window.addEventListener('focus', wakeup); document.addEventListener('visibilitychange', onVis)
@@ -344,7 +344,9 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
       const curDoc = r.fileDocuments.get(path)
       if (curDoc?.revision === draftBaseRevision) publishDocument(path, { ...curDoc, content, revision: result.revision, size: new TextEncoder().encode(content).byteLength })
     }
-    queueSummaryRefreshAfterSave()
+    if (workspaceChangeAffectsSummary({ path, type: 'updated' })) {
+      queueSummaryRefreshAfterSave()
+    }
     return result
   }, [projectId, publishDocument, queueSummaryRefreshAfterSave, r, recordFileVersion])
 
@@ -410,7 +412,7 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     refreshAfterAgentFileChange: useCallback(async (changedPath?: string, impact: WorkspaceChangeImpact = 'structure') => {
       if (!projectId) return
       const openRefreshes = [...r.fileDocuments.keys()].filter((p) => !changedPath || changedPath === p || changedPath.endsWith(`/${p}`)).map((p) => refreshSelectedFile(projectId, p))
-      await Promise.all([fetchBookSnapshot({}, impact === 'structure' ? 'all' : 'summary'), ...openRefreshes])
+      await Promise.all([fetchBookSnapshot({ showLoading: false, clearOnError: false }, impact === 'structure' ? 'all' : 'summary'), ...openRefreshes])
     }, [fetchBookSnapshot, projectId, r, refreshSelectedFile]),
     refreshAll: useCallback(async () => {
       clearDocumentCache(false)

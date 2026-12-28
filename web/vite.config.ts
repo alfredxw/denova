@@ -24,7 +24,13 @@ const domTests = [
   'src/features/interactive/components/director-console/persistence.test.ts',
 ]
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig(({ command, mode }) => {
+  // Always compile production bundles with NODE_ENV=production so an inherited
+  // NODE_ENV=development shell never ships React's development runtime or jsxDEV.
+  if (command === 'build' && !process.env.VITEST) {
+    process.env.NODE_ENV = 'production'
+  }
+  return {
   plugins: [react(), tailwindcss()],
   // Isolated browser-test servers must not replace a running dev server's
   // optimized modules while it still holds their previous metadata in memory.
@@ -82,8 +88,14 @@ export default defineConfig(({ mode }) => ({
             // Shared dependencies (especially React) must not be absorbed into
             // optional SDK chunks, or every page has to load those SDKs too.
             { name: 'pierre-diffs', test: /node_modules[\\/]@pierre[\\/]diffs[\\/]/, priority: 50 },
+            // Keep heavy lazy-only libraries isolated so index.html never preloads them on boot.
+            { name: 'katex', test: /node_modules[\\/](?:katex|@streamdown[\\/]math|mhchemparser|rehype-katex|remark-math)[\\/]/, priority: 45 },
             // Keep asynchronously loaded grammars and themes behind their own entries.
             { name: 'shiki', test: /node_modules[\\/](?:shiki|@shikijs)[\\/]/, priority: 40, entriesAware: true },
+            { name: 'tiptap', test: /node_modules[\\/](?:@tiptap|prosemirror-|orderedmap|rope-sequence|w3c-keyname|linkifyjs)[\\/]/, priority: 35 },
+            { name: 'xterm', test: /node_modules[\\/]@xterm[\\/]/, priority: 35 },
+            { name: 'pierre-trees', test: /node_modules[\\/]@pierre[\\/]trees[\\/]/, priority: 35 },
+            { name: 'rjsf', test: /node_modules[\\/](?:@rjsf|ajv)[\\/]/, priority: 35 },
             { name: 'monaco', test: /node_modules[\\/](?:monaco-editor|@monaco-editor)[\\/]/, priority: 30 },
             // Chart/scale factories share module-level initialization; splitting
             // this cluster can instantiate an uninitialized InternMap in production.
@@ -125,4 +137,5 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
-}))
+}
+})

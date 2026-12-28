@@ -7,7 +7,6 @@ import { MOBILE_PROJECT_OPEN_EVENT, showMobileWritingView } from '@/components/l
 import { CollapsiblePanelSeparator, CollapsibleResizablePanel, PanelMotionGroup } from '@/components/layout/panel-motion'
 import { createStablePortalHost, StablePortalSlot } from '@/components/layout/stable-portal-slot'
 import { resolvePanelInitialSize, usePersistedPanelLayout } from '@/components/layout/use-persisted-panel-layout'
-import { AgentSubAgentSessionPanel } from '@/components/Chat/AgentSubAgentSessionPanel'
 import type { ToolNavigationIntent } from '@/components/Chat/tool-navigation'
 import type { WritingDocumentEditor } from '@/components/Editor/WritingDocumentEditor'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
@@ -28,9 +27,11 @@ import { TabController, type Tab } from './TabController'
 import type { ReviewFeedbackNavigationTarget } from './use-review-feedback-navigation'
 import { lazyWorkbenchView, RetainedWorkbenchRouteLayer } from './WorkbenchRouteHost'
 
+const AgentSubAgentSessionPanel = lazyWorkbenchView(() => import('@/components/Chat/AgentSubAgentSessionPanel').then((m) => m.AgentSubAgentSessionPanel))
 const LoreWorkspaceTab = lazyWorkbenchView(() => import('@/features/lore/LoreWorkspaceTab').then((m) => m.LoreWorkspaceTab))
 const WritingReferencePane = lazyWorkbenchView(() => import('./WritingReferencePane').then((m) => m.WritingReferencePane))
-const WritingDocumentEditorView = lazyWorkbenchView(() => import('@/components/Editor/WritingDocumentEditor').then((m) => m.WritingDocumentEditor))
+const loadWritingDocumentEditor = () => import('@/components/Editor/WritingDocumentEditor').then((m) => m.WritingDocumentEditor)
+const WritingDocumentEditorView = lazyWorkbenchView(loadWritingDocumentEditor)
 const WritingSourceEditorView = lazyWorkbenchView(() => import('@/components/Editor/WritingSourceEditor').then((m) => m.WritingSourceEditor))
 const ProjectBinaryPreview = lazyWorkbenchView(() => import('@/features/files/ProjectSourceEditor').then((m) => m.ProjectBinaryPreview))
 const ChangeReviewWorkspaceView = lazyWorkbenchView(() => import('@/features/changes/review/ChangeReviewWorkspace').then((m) => m.ChangeReviewWorkspace))
@@ -79,6 +80,9 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
   const { visible, loadingLabel, projectId, workspace, fileTree, activeReviewThreadID, activeTab, tabs, summary, fileDocument, fileDocuments, loreEmpty, loreItems = [], referencePaneState = EMPTY_REFERENCE_PANE_STATE, referenceFileLoadStatus = 'idle', onRegisterCenterWidthGetter, onOpenReferenceTarget, onQuoteSelection, onReferenceLoreItem } = props
   const isMobile = useIsMobile()
   const { t } = useTranslation()
+  useEffect(() => {
+    if (visible) void loadWritingDocumentEditor()
+  }, [visible])
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     if (!onRegisterCenterWidthGetter) return

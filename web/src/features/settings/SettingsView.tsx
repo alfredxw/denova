@@ -26,7 +26,7 @@ const NON_WIN_SHELL_KEYS = ['settings.agent.shellEnvironmentMode', 'settings.age
 
 export function SettingsView({ visible = true }: { visible?: boolean }) {
   const { t } = useTranslation(), isMobile = useIsMobile(), contentRef = useRef<HTMLDivElement>(null)
-  const { error: refreshError } = useQuery({ ...settingsQueryOptions(GLOBAL_SETTINGS_TARGET), enabled: visible, staleTime: 0, refetchOnWindowFocus: 'always' })
+  const { error: refreshError } = useQuery({ ...settingsQueryOptions(GLOBAL_SETTINGS_TARGET), enabled: visible, staleTime: 15_000, refetchOnWindowFocus: false })
   const { layered, draft, setDraft, error, autosaveStatus, autosaveError, saveNow } = useLayeredSettingsDraft({ target: GLOBAL_SETTINGS_TARGET, layer: 'user', sourcePrefix: 'settings-view' })
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general'), [fieldRequest, setFieldRequest] = useState<SettingsFieldRequest>(), [search, setSearch] = useState('')
   const ready = Boolean(layered), selectSection = useCallback((id: SettingsSectionId, fieldKey?: string) => setFieldRequest({ id, fieldKey }), [])

@@ -77,11 +77,13 @@ function AgentChatConversationTabComponent(props: AgentChatConversationTabProps)
     if (draft) { setReady(true); return }
     if (flags.current.init) return
     flags.current.init = true
-    void Promise.all([chat.loadSessions(), chat.loadHistory(sessionId)])
+    const initLoads: Promise<unknown>[] = [chat.loadHistory(sessionId)]
+    if (!host?.sessions) initLoads.push(chat.loadSessions())
+    void Promise.all(initLoads)
       .then(() => { if (flags.current.mounted) setReady(true); return chat.resumeActiveChat(sessionId) })
       .catch((error) => console.error('[AgentChatConversationTab] initial sync failed', { projectId, sessionId, error }))
       .finally(() => { if (flags.current.mounted) setReady(true) })
-  }, [chat.loadHistory, chat.loadSessions, chat.resumeActiveChat, draft, projectId, sessionId])
+  }, [chat.loadHistory, chat.loadSessions, chat.resumeActiveChat, draft, host?.sessions, projectId, sessionId])
 
   useEffect(() => {
     if (flags.current.syncRevision === syncRevision) return
@@ -137,14 +139,28 @@ function AgentChatConversationTabComponent(props: AgentChatConversationTabProps)
     }
   }, [active, chat.addLoreReference, chat.addReference, chat.addStyleScene, chat.addTextSelection, ctx])
 
-  const branch = async (view: AgentMessageView) => {
+  const branch = useCallback(async (view: AgentMessageView) => {
     const messageId = view.metadata.canonical_message_id?.trim()
     if (!onBranchSession || draft || flags.current.branching || !messageId) return
     flags.current.branching = true
     try { onBranchSession(await branchAgentChatSession(projectId, sessionId, messageId)); notifyAgentChatProjectUpdated(projectId) }
     catch (error) { console.error(`[AgentChatConversationTab] branching failed project_id=${projectId} session_id=${sessionId}`, error); toast.error(t('chat.sessionRail.branchFailed'), { description: error instanceof Error ? error.message : String(error) }) }
     finally { flags.current.branching = false }
-  }
+  }, [draft, onBranchSession, projectId, sessionId, t])
+
+  const handleCreateBranch = useMemo(
+    () => (onBranchSession && !draft ? (v: AgentMessageView) => { void branch(v) } : undefined),
+    [branch, draft, onBranchSession],
+  )
+  const handleAnalyzeContext = useCallback(
+    (m: string, o?: Parameters<typeof chat.analyzeContext>[1]) => chat.analyzeContext(messageTransform?.(m) ?? m, o),
+    [chat.analyzeContext, messageTransform],
+  )
+  const handleRetryRecovery = useCallback(() => { void chat.resumeActiveChat() }, [chat.resumeActiveChat])
+  const handleWorkspaceChanged = useCallback(
+    (paths: string[]) => onWorkspaceChanged?.(workspace, paths, { impact: 'structure', origin: 'external' }),
+    [onWorkspaceChanged, workspace],
+  )
 
   return (
     <AgentPanel
@@ -163,13 +179,13 @@ function AgentChatConversationTabComponent(props: AgentChatConversationTabProps)
       references={chat.references} loreReferences={chat.loreReferences} loreReferenceLabels={host?.loreReferenceLabels ?? EMPTY_LABELS}
       loreSuggestions={host?.loreSuggestions ?? EMPTY_SUGGESTIONS} styleScenes={chat.styleScenes} textSelections={chat.textSelections} planMode={chat.planMode}
       hasEarlierMessages={chat.hasEarlierMessages} isLoadingEarlierHistory={chat.isLoadingEarlierHistory} fileSuggestions={host?.fileSuggestions ?? EMPTY_FILES}
-      onCreateSession={props.onCreateSession} onCreateBranch={onBranchSession && !draft ? (v) => { void branch(v) } : undefined}
+      onCreateSession={props.onCreateSession} onCreateBranch={handleCreateBranch}
       onSwitchSession={host?.onSwitchSession ?? chat.switchChatSession} onRenameSession={host?.onRenameSession ?? chat.renameChatSession}
       onDeleteSession={host?.onDeleteSession ?? chat.deleteChatSession} onLoadEarlierHistory={chat.loadEarlierHistory} onRefreshHistory={chat.loadHistory}
       onAnswerAsk={client.answerSessionAsk} onCancelAsk={client.cancelSessionAsk} onRemoveContextCompaction={client.removeContextCompaction}
-      onSend={send} onAnalyzeContext={(m, o) => chat.analyzeContext(messageTransform?.(m) ?? m, o)} ideContext={host?.ideContext}
+      onSend={send} onAnalyzeContext={handleAnalyzeContext} ideContext={host?.ideContext}
       onStop={chat.stop} onSuspend={chat.suspend} onResumeTask={chat.resumeTask} recoveryFailed={chat.recoveryFailed}
-      onRetryRecovery={() => { void chat.resumeActiveChat() }} onSteerQueuedCommand={chat.steerQueuedCommand}
+      onRetryRecovery={handleRetryRecovery} onSteerQueuedCommand={chat.steerQueuedCommand}
       onDeleteQueuedCommand={chat.deleteQueuedCommand} onEditQueuedCommand={chat.editQueuedCommand} onReferenceRemove={chat.removeReference}
       onLoreReferenceAdd={chat.addLoreReference} onLoreReferenceRemove={chat.removeLoreReference} onStyleSceneAdd={chat.addStyleScene}
       onStyleSceneRemove={chat.removeStyleScene} onTextSelectionRemove={chat.removeTextSelection} onInsertIllustration={host?.onInsertIllustration}
@@ -177,7 +193,7 @@ function AgentChatConversationTabComponent(props: AgentChatConversationTabProps)
       onExitPlanMode={chat.exitPlanMode} onOpenChangeReview={props.onOpenChangeReview}
       activeSubAgentSession={props.activeSubAgentSession ?? host?.activeSubAgentSession}
       onSubAgentSessionOpen={props.onSubAgentSessionOpen ?? host?.onSubAgentSessionOpen}
-      onWorkspaceChanged={(paths) => onWorkspaceChanged?.(workspace, paths, { impact: 'structure', origin: 'external' })}
+      onWorkspaceChanged={handleWorkspaceChanged}
     />
   )
 }

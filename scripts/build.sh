@@ -20,7 +20,7 @@ if [ -d "web" ]; then
         echo "  安装依赖..."
         pnpm install
     fi
-    pnpm build
+    NODE_ENV=production pnpm build
     cd ..
     # Keep the directory required by v0.5.1 package validation.
     mkdir -p "${OUTPUT_DIR}/web"

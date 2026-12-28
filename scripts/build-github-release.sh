@@ -203,7 +203,7 @@ if [[ -z "${DENOVA_RELEASE_FRONTEND_DIR:-}" ]]; then
   echo "==> Preparing frontend (run CI separately before publishing)"
   run_pnpm -C "${ROOT_DIR}/web" install --frozen-lockfile
   run_pnpm -C "${ROOT_DIR}/web" check:i18n
-  run_pnpm -C "${ROOT_DIR}/web" build
+  NODE_ENV=production run_pnpm -C "${ROOT_DIR}/web" build
 fi
 if [[ ! -s "${FRONTEND_DIR}/index.html" ]]; then
   echo "Error: missing built frontend: ${FRONTEND_DIR}/index.html" >&2

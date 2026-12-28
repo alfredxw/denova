@@ -5,6 +5,7 @@ import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/sett
 import { toast } from '@/lib/toast'
 import type { AgentChatPendingAction } from './AgentChatConversationTab'
 import { createAgentChatSession, deleteAgentChatSession, getAgentChatActivity, getAgentChatProjects, renameAgentChatSession, type AgentChatHistoryItem, type AgentChatProject, type AgentChatSession } from './api'
+import { clearConversationState } from './conversation-state-store'
 import { AGENT_CHAT_SESSION_NAVIGATION_EVENT, completeAgentChatSessionNavigation, pendingAgentChatSessionNavigation, type AgentChatSessionNavigationTarget } from './session-navigation'
 import {
   appendTab, createTabId, emptyProjectTabState, moveTab, nextActiveTabId, persistWorkbenchState,
@@ -23,8 +24,10 @@ const openAgentBindings = (wb: AgentChatWorkbenchState) => new Set(
   Object.entries(wb.projects).flatMap(([pid, s]) => s.tabs.filter((t) => t.kind === 'agent').map((t) => sessionKey(pid, t.sessionId))),
 )
 
+const WORKBENCH_FOCUS_REFRESH_COOLDOWN_MS = 30_000
+
 /** Owns AgentChat projects, persisted tab layout, draft flushing, terminal PTY lifecycle, and session navigation. */
-export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlushHandler | null) => void) {
+export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlushHandler | null) => void, active = true) {
   const { t } = useTranslation()
   const [projects, setProjects] = useState<AgentChatProject[]>([])
   const [projectsLoading, setProjectsLoading] = useState(true)
@@ -42,7 +45,7 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
   const mountedRef = useRef(mountedTabKeys); mountedRef.current = mountedTabKeys
   const liveRef = useRef<ReadonlySet<string>>(new Set())
   const flushRef = useRef(new Map<string, EditorFlushHandler>())
-  const life = useRef({ mounted: false, refreshSeq: 0, reconciled: false, closedTerms: new Set<string>(), prevTerms: new Map<string, string | undefined>(), releasing: new Set<string>() })
+  const life = useRef({ mounted: false, refreshSeq: 0, lastRefreshAt: 0, reconciled: false, closedTerms: new Set<string>(), prevTerms: new Map<string, string | undefined>(), releasing: new Set<string>() })
 
   const updateProject = useCallback((projectID: string, updater: (s: AgentChatProjectTabState) => AgentChatProjectTabState | null, opts?: { activate?: boolean; create?: boolean }) => {
     setWorkbench((cur) => {
@@ -87,11 +90,27 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
   }, [])
 
   useEffect(() => {
-    life.current.mounted = true; void refreshProjects()
-    const onVisible = () => { if (document.visibilityState === 'visible') void refreshProjects() }
+    life.current.mounted = true
+    return () => { life.current.mounted = false }
+  }, [])
+
+  useEffect(() => {
+    if (!active) return
+    const now = Date.now()
+    if (life.current.lastRefreshAt === 0 || now - life.current.lastRefreshAt >= WORKBENCH_FOCUS_REFRESH_COOLDOWN_MS) {
+      life.current.lastRefreshAt = now
+      void refreshProjects()
+    }
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      const ts = Date.now()
+      if (ts - life.current.lastRefreshAt < WORKBENCH_FOCUS_REFRESH_COOLDOWN_MS) return
+      life.current.lastRefreshAt = ts
+      void refreshProjects()
+    }
     window.addEventListener('focus', onVisible); document.addEventListener('visibilitychange', onVisible)
-    return () => { life.current.mounted = false; window.removeEventListener('focus', onVisible); document.removeEventListener('visibilitychange', onVisible) }
-  }, [refreshProjects])
+    return () => { window.removeEventListener('focus', onVisible); document.removeEventListener('visibilitychange', onVisible) }
+  }, [active, refreshProjects])
 
   useEffect(() => {
     if (!projectsLoading) persistWorkbenchState(workbench)
@@ -172,7 +191,7 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
       const secondaryVisible = state.secondaryVisible && tabsInGroup(tabs, 'secondary').length > 0
       return { ...state, tabs, activeTabIds, focusedGroup: secondaryVisible ? state.focusedGroup : 'primary', secondaryVisible }
     })
-    closingKeys.forEach((k) => flushRef.current.delete(k))
+    closingKeys.forEach((k) => { flushRef.current.delete(k); clearConversationState(k) })
     setMountedTabKeys((cur) => new Set([...cur].filter((k) => !closingKeys.has(k))))
     return true
   }, [flushTabDrafts, releaseTerminal, updateProject])
@@ -226,7 +245,7 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
   }, [isSessionRunning, liveRunning, openBindings, projects])
 
   useEffect(() => {
-    if (!detachedRunning.size) return
+    if (!active || !detachedRunning.size) return
     let stopped = false; let pending = false
     const id = window.setInterval(() => {
       if (pending) return
@@ -238,7 +257,7 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
       }).catch((error) => console.warn('[useAgentChatWorkbench] refreshing detached activity failed', { error })).finally(() => { pending = false })
     }, 2_000)
     return () => { stopped = true; window.clearInterval(id) }
-  }, [detachedRunning, openBindings, refreshProjects])
+  }, [active, detachedRunning, openBindings, refreshProjects])
 
   const activitiesByProject = useMemo(() => new Map<string, readonly AgentChatSidebarActivity[]>(projects.map((project) => {
     const state = workbench.projects[project.id] ?? emptyProjectTabState()
