@@ -42,6 +42,9 @@ func (s *Service) Restore(id string, settings VersionAutoSettings) (VersionResto
 func (s *Service) RestoreWithPaths(id string, paths []string, settings VersionAutoSettings) (VersionRestoreResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return VersionRestoreResult{}, ErrVersionClosed
+	}
 	return s.applyRestoreLocked(id, paths, settings, false)
 }
 

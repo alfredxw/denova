@@ -65,6 +65,7 @@ const (
 var (
 	ErrVersionNotFound            = errors.New("version not found")
 	ErrVersionClean               = errors.New("workspace has no changes to save")
+	ErrVersionClosed              = errors.New("version service is closed")
 	versionHistoryReference       = plumbing.ReferenceName("refs/denova/history")
 	versionLegacyHistoryReference = plumbing.ReferenceName("refs/denova/legacy-history")
 	versionCurrentReference       = plumbing.ReferenceName("refs/denova/current")
@@ -96,6 +97,7 @@ type Service struct {
 	lastGCAt          time.Time
 	lastSnapshotOrder int64
 	activePins        map[string]plumbing.Hash
+	closed            bool
 
 	autoMu               sync.Mutex
 	autoTimer            *time.Timer
@@ -322,6 +324,9 @@ func normalizeVersionAutoSettings(s VersionAutoSettings) VersionAutoSettings {
 func (s *Service) MaybeCreateTimed(settings VersionAutoSettings) (VersionAutoResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return VersionAutoResult{}, ErrVersionClosed
+	}
 	settings = normalizeVersionAutoSettings(settings)
 	if !settings.TimedEnabled {
 		return VersionAutoResult{Skipped: true, Reason: "automatic versions are disabled"}, nil
@@ -383,6 +388,10 @@ func (s *Service) Close() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
 	if len(s.activePins) == 0 {
 		return
 	}
@@ -444,6 +453,8 @@ func (s *Service) runScheduledAutoVersion(generation uint64) {
 		err = run()
 	}
 	switch {
+	case errors.Is(err, ErrVersionClosed):
+		slog.DebugContext(context.Background(), fmt.Sprintf("[versions] Automatic version skipped because service closed workspace=%q", s.workspace))
 	case err != nil:
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[versions] Automatic version creation failed workspace=%q err=%v", s.workspace, err))
 	case result.Skipped:
@@ -477,6 +488,9 @@ func (s *Service) Create(message, source string, settings VersionAutoSettings) (
 }
 
 func (s *Service) createLocked(message, source string, settings VersionAutoSettings, skipRetention bool) (VersionCommandResult, error) {
+	if s.closed {
+		return VersionCommandResult{}, ErrVersionClosed
+	}
 	source, message = normalizeVersionSource(source), strings.TrimSpace(message)
 	if message == "" {
 		message = defaultSourceMessages[source]
@@ -632,6 +646,9 @@ func (s *Service) ListSnapshots(filter SnapshotFilter) ([]VersionEntry, error) {
 func (s *Service) DismissSnapshot(id string) (VersionEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return VersionEntry{}, ErrVersionClosed
+	}
 	entry, err := s.findVersion(id)
 	if err != nil {
 		return VersionEntry{}, err
@@ -696,6 +713,9 @@ func (s *Service) BeginTurnCheckpoint(ctx context.Context, runID, sessionID stri
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return TurnCheckpointHandle{}, ErrVersionClosed
+	}
 	repo, err := s.openRepo(true)
 	if err != nil {
 		return TurnCheckpointHandle{}, err
@@ -740,6 +760,9 @@ func (s *Service) BeginTurnCheckpoint(ctx context.Context, runID, sessionID stri
 func (s *Service) CancelTurnCheckpoint(handle TurnCheckpointHandle) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrVersionClosed
+	}
 	repo, err := s.openRepo(false)
 	if err != nil {
 		s.releaseTurnPinLocked(nil, handle)
@@ -776,6 +799,9 @@ func (s *Service) FinishTurnCheckpoint(ctx context.Context, handle TurnCheckpoin
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrVersionClosed
+	}
 	repo, err := s.openRepo(true)
 	if err != nil {
 		return nil, err
@@ -825,6 +851,9 @@ func (s *Service) FinishTurnCheckpoint(ctx context.Context, handle TurnCheckpoin
 func (s *Service) UndoTurn(id string, paths []string, settings VersionAutoSettings) (VersionRestoreResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return VersionRestoreResult{}, ErrVersionClosed
+	}
 	entry, err := s.findVersion(id)
 	if err != nil {
 		return VersionRestoreResult{}, err

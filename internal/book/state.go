@@ -55,6 +55,7 @@ const (
 var (
 	ErrVersionNotFound = versions.ErrVersionNotFound
 	ErrVersionClean    = versions.ErrVersionClean
+	ErrVersionClosed   = versions.ErrVersionClosed
 )
 
 type (

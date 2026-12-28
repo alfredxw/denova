@@ -3,6 +3,7 @@ package versions
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -797,6 +799,68 @@ func TestRestoreRecoversFromCorruptedAssetMetadata(t *testing.T) {
 func newVersionTestService(t *testing.T, ws string) *Service {
 	t.Helper()
 	return NewService(ws, filepath.Join(t.TempDir(), "repository"))
+}
+
+func TestClosedServiceRejectsWritesAndAtomicJSONIsConcurrentSafe(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, ws, "chapters/ch1.md", "v1")
+	svc := NewService(ws, filepath.Join(t.TempDir(), "repo"))
+	settings := DefaultAutoSettings()
+	first := must(svc.Create("v1", VersionSourceManual, settings))(t)
+	writeFile(t, ws, "chapters/ch1.md", "v2")
+	cp := must(svc.BeginTurnCheckpoint(context.Background(), "run-close", "s1"))(t)
+	svc.Close()
+	svc.Close() // idempotent
+
+	if _, err := svc.Create("after-close", VersionSourceManual, settings); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("Create after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.MaybeCreateTimed(settings); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("MaybeCreateTimed after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.BeginTurnCheckpoint(context.Background(), "run-2", "s1"); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("BeginTurnCheckpoint after Close = %v, want ErrVersionClosed", err)
+	}
+	if err := svc.CancelTurnCheckpoint(cp); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("CancelTurnCheckpoint after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.FinishTurnCheckpoint(context.Background(), cp, []string{"chapters/ch1.md"}); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("FinishTurnCheckpoint after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.DismissSnapshot(first.Version.ID); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("DismissSnapshot after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.RestoreWithPaths(first.Version.ID, nil, settings); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("RestoreWithPaths after Close = %v, want ErrVersionClosed", err)
+	}
+	if _, err := svc.UndoTurn(first.Version.ID, nil, settings); !errors.Is(err, ErrVersionClosed) {
+		t.Fatalf("UndoTurn after Close = %v, want ErrVersionClosed", err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "state.json")
+	var wg sync.WaitGroup
+	errs := make(chan error, 8*16)
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 16 {
+				if err := writeAtomicJSON(dst, map[string]int{"worker": worker, "iter": i}); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent writeAtomicJSON failed: %v", err)
+	}
+	var decoded map[string]int
+	if err := json.Unmarshal(must(os.ReadFile(dst))(t), &decoded); err != nil {
+		t.Fatalf("corrupt JSON after concurrent writeAtomicJSON: %v", err)
+	}
 }
 
 func writeFile(t *testing.T, root, rel, content string) {
