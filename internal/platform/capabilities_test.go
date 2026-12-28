@@ -634,3 +634,57 @@ func TestPluginPagesContributionsAndProjectConfigPreservation(t *testing.T) {
 		t.Fatalf("SaveProjectConfiguration clobbered unrelated settings: %s", raw)
 	}
 }
+
+func TestBackendViewProxyBlocksPathTraversalAndPreservesCSP(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastPath, lastAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upstreamHits.Add(1)
+		lastPath, lastAuth = req.URL.Path, req.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	var view View
+	view.ID, view.Source.Kind, view.Source.Path = "main", "backend", "/ui"
+	rt := &Runtime{
+		ctx:          context.Background(),
+		status:       "running",
+		baseURL:      "http://127.0.0.1:49152",
+		parentOrigin: "http://127.0.0.1:7788",
+		owner: &activation{
+			release: Release{Manifest: Manifest{Views: []View{view}}},
+			process: &backendProcess{baseURL: upstream.URL, token: "host-secret-token"},
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49152/views/main/assets/app.js", nil)
+	rec := httptest.NewRecorder()
+	rt.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || lastPath != "/ui/assets/app.js" || lastAuth != "Bearer host-secret-token" {
+		t.Fatalf("legitimate backend view failed: status=%d path=%q auth=%q", rec.Code, lastPath, lastAuth)
+	}
+	wantCSP := "frame-ancestors http://127.0.0.1:7788; object-src 'none'; base-uri 'self'"
+	if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Fatalf("CSP = %q, want %q", got, wantCSP)
+	}
+
+	upstreamHits.Store(0)
+	for _, target := range []string{
+		"http://127.0.0.1:49152/views/main/../../tools/secret",
+		"http://127.0.0.1:49152/views/main/..%2f..%2ftools/secret",
+		"http://127.0.0.1:49152/views/main/sub/../../tools/secret",
+		`http://127.0.0.1:49152/views/main/..\tools/secret`,
+	} {
+		badReq := httptest.NewRequest(http.MethodGet, target, nil)
+		badRec := httptest.NewRecorder()
+		rt.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("traversal %q got status=%d body=%s, want 400", target, badRec.Code, badRec.Body.String())
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("traversal requests reached backend %d times", upstreamHits.Load())
+	}
+}

@@ -84,6 +84,8 @@ func evalCmdSpec(spec cmdSpec, args []string, b pathBoundary) bool {
 		return false
 	}
 	denyFlags, denyPrefix, valueOpts := strings.Fields(spec.denyFlags), strings.Fields(spec.denyPrefix), strings.Fields(spec.valueOpts)
+	effectiveDenyShort := spec.denyShort + shortFlagChars(denyFlags)
+	checkedShort := shortFlagChars(strings.Fields(spec.methodFlags+" "+spec.headerFlags+" "+spec.pathFlags+" "+spec.cookieFlag))
 	checks := []flagCheck{
 		{spec.methodFlags, func(v string) bool { return strings.EqualFold(v, "GET") }},
 		{spec.headerFlags, func(v string) bool {
@@ -94,7 +96,9 @@ func evalCmdSpec(spec cmdSpec, args []string, b pathBoundary) bool {
 	}
 	ops, ok := scanFlags(args, false, func(arg string, i *int) bool {
 		lower := strings.ToLower(arg)
-		if (!strings.HasPrefix(arg, "--") && spec.denyShort != "" && strings.ContainsAny(arg[1:], spec.denyShort)) ||
+		isShortBundle := len(arg) > 2 && arg[0] == '-' && arg[1] != '-'
+		if (!strings.HasPrefix(arg, "--") && effectiveDenyShort != "" && strings.ContainsAny(arg[1:], effectiveDenyShort)) ||
+			(isShortBundle && checkedShort != "" && !strings.ContainsAny(arg[1:2], checkedShort) && strings.ContainsAny(arg[2:], checkedShort)) ||
 			slices.ContainsFunc(denyPrefix, func(p string) bool { return strings.HasPrefix(lower, p) }) ||
 			slices.ContainsFunc(denyFlags, func(f string) bool {
 				if strings.HasPrefix(f, "--") {
@@ -438,33 +442,151 @@ func safeAWK(args []string, b pathBoundary) bool {
 	if !ok || len(rest) == 0 {
 		return false
 	}
-	prog, inputs, quoted, escaped := rest[0], rest[1:], byte(0), false
+	// Track token context so AWK regex literals (/.../) are distinguished from
+	// division (/) and never desynchronize double-quoted string scanning.
+	prog, inputs := rest[0], rest[1:]
+	expectValue, pendingCondParen := true, false
+	var condParenStack []bool
 	for i := 0; i < len(prog); {
 		ch := prog[i]
-		if quoted != 0 {
-			if !escaped && ch == quoted {
-				quoted = 0
-			}
-			escaped, i = !escaped && ch == '\\', i+1
-			continue
-		}
 		switch {
+		case ch == ' ' || ch == '\t' || ch == '\r':
+			i++
+		case ch == '\n':
+			expectValue, pendingCondParen, i = true, false, i+1
 		case ch == '"':
-			quoted, i = ch, i+1
+			end, ok := scanAWKQuotedString(prog, i)
+			if !ok {
+				return false
+			}
+			expectValue, pendingCondParen, i = false, false, end
+		case ch == '/' && expectValue:
+			end, ok := scanAWKRegexLiteral(prog, i)
+			if !ok {
+				return false
+			}
+			expectValue, pendingCondParen, i = false, false, end
 		case ch == '#' || ch == '>' || ch == '|' || ch == '@' || (ch == '\\' && i+1 < len(prog) && prog[i+1] == '\n'):
 			return false
+		case ch == '(':
+			condParenStack = append(condParenStack, pendingCondParen)
+			expectValue, pendingCondParen, i = true, false, i+1
+		case ch == ')':
+			isCond := false
+			if n := len(condParenStack); n > 0 {
+				isCond = condParenStack[n-1]
+				condParenStack = condParenStack[:n-1]
+			}
+			expectValue, pendingCondParen, i = isCond, false, i+1
+		case ch == ']':
+			expectValue, pendingCondParen, i = false, false, i+1
+		case (ch == '+' || ch == '-') && i+1 < len(prog) && prog[i+1] == ch:
+			pendingCondParen, i = false, i+2
+		case strings.ContainsRune("{};[,~!=+-*%^<?:&/", rune(ch)):
+			expectValue, pendingCondParen, i = true, false, i+1
+		case ch >= '0' && ch <= '9':
+			for i++; i < len(prog) && ((prog[i] >= '0' && prog[i] <= '9') || prog[i] == '.'); i++ {
+			}
+			expectValue, pendingCondParen = false, false
 		case awkIdent(ch, true):
 			start := i
 			for i++; i < len(prog) && awkIdent(prog[i], false); i++ {
 			}
-			if oneOf(prog[start:i], "system", "getline", "argv", "argc", "environ") {
+			word := prog[start:i]
+			if oneOf(word, "system", "getline", "argv", "argc", "environ") {
 				return false
 			}
+			pendingCondParen = oneOf(word, "if", "while", "for")
+			expectValue = pendingCondParen || oneOf(word, "print", "printf", "return", "delete", "exit", "in", "do", "else")
 		default:
-			i++
+			expectValue, pendingCondParen, i = false, false, i+1
 		}
 	}
-	return quoted == 0 && !escaped && !slices.ContainsFunc(inputs, func(in string) bool { return in != "-" && !isAssign(in) && !b.containsLiteral(in) })
+	return len(condParenStack) == 0 && !slices.ContainsFunc(inputs, func(in string) bool { return in != "-" && !isAssign(in) && !b.containsLiteral(in) })
+}
+
+func shortFlagChars(flags []string) string {
+	var b strings.Builder
+	for _, f := range flags {
+		if len(f) == 2 && f[0] == '-' && f[1] != '-' {
+			b.WriteByte(f[1])
+		}
+	}
+	return b.String()
+}
+
+func scanAWKQuotedString(prog string, start int) (int, bool) {
+	escaped := false
+	for i := start + 1; i < len(prog); i++ {
+		ch := prog[i]
+		if ch == '\n' {
+			return 0, false
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+
+func scanAWKRegexLiteral(prog string, start int) (int, bool) {
+	inClass, classStart, escaped := false, -1, false
+	for i := start + 1; i < len(prog); i++ {
+		ch := prog[i]
+		if ch == '\n' {
+			return 0, false
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inClass {
+			// Fail closed on backslash-escaped class delimiters that differ between gawk and POSIX/BSD awk.
+			if ch == '\\' {
+				if i+1 >= len(prog) || strings.ContainsRune(`]/"\`, rune(prog[i+1])) {
+					return 0, false
+				}
+				escaped = true
+				continue
+			}
+			if ch == '[' && i+1 < len(prog) && (prog[i+1] == ':' || prog[i+1] == '.' || prog[i+1] == '=') {
+				delim := prog[i+1]
+				end := strings.Index(prog[i+2:], string([]byte{delim, ']'}))
+				if end < 0 {
+					return 0, false
+				}
+				i += 2 + end + 1
+				continue
+			}
+			if ch == ']' && i > classStart {
+				inClass = false
+			}
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '[' {
+			inClass, classStart = true, i+1
+			if classStart < len(prog) && prog[classStart] == '^' {
+				classStart++
+			}
+			continue
+		}
+		if ch == '/' {
+			return i + 1, true
+		}
+	}
+	return 0, false
 }
 
 func classifyPowerShellCall(words []string, b pathBoundary, mode config.AgentApprovalMode) commandClass {
@@ -603,10 +725,10 @@ func criticalBashCommand(command string) *Decision {
 		}
 		words, lit := resolveBashWords(call.Args, nil, true)
 		if !lit {
-			return false
+			return blocked == nil
 		}
 		if words = unwrapCommandPrefix(words); len(words) == 0 {
-			return false
+			return blocked == nil
 		}
 		name := commandBase(words[0])
 		if name == "busybox" && len(words) > 1 {
@@ -661,7 +783,7 @@ func criticalBashCommand(command string) *Decision {
 				}
 			}
 		}
-		return false
+		return blocked == nil
 	})
 	return blocked
 }

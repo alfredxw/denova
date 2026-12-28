@@ -398,20 +398,25 @@ func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) error 
 		if r.owner.process == nil {
 			return failure("RUNTIME_UNAVAILABLE", "Backend is not ready")
 		}
+		targetPath, err := backendViewTargetPath(view.Source.Path, parts[1])
+		if err != nil {
+			return err
+		}
 		target, _ := url.Parse(r.owner.process.baseURL)
 		proxy := httputil.NewSingleHostReverseProxy(target)
 		proxy.Transport = localHTTPClient.Transport
 		orig := proxy.Director
 		proxy.Director = func(req *http.Request) {
 			orig(req)
-			req.URL.Path = path.Join(view.Source.Path, parts[1])
+			req.URL.Path = targetPath
+			req.URL.RawPath = ""
 			req.Header.Del("Cookie")
 			req.Header.Set("Authorization", "Bearer "+r.owner.process.token)
 		}
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			resp.Header.Del("Set-Cookie")
 			resp.Header.Del("Access-Control-Allow-Origin")
-			resp.Header.Set("Content-Security-Policy", "frame-ancestors "+r.parentOrigin)
+			resp.Header.Set("Content-Security-Policy", "frame-ancestors "+r.parentOrigin+"; object-src 'none'; base-uri 'self'")
 			return nil
 		}
 		proxy.ServeHTTP(w, request)
@@ -444,6 +449,27 @@ func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) error 
 	w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
 	http.ServeContent(w, request, name, info.ModTime(), file)
 	return nil
+}
+
+func backendViewTargetPath(basePath, subpath string) (string, error) {
+	if strings.ContainsAny(subpath, "\\\x00") {
+		return "", failure("INVALID_ARGUMENT", "Invalid view path")
+	}
+	for _, seg := range strings.Split(subpath, "/") {
+		if seg == ".." {
+			return "", failure("INVALID_ARGUMENT", "View path cannot traverse parent directories")
+		}
+	}
+	base := path.Clean("/" + basePath)
+	rel := path.Clean("/" + subpath)
+	target := path.Join(base, rel)
+	if strings.HasSuffix(subpath, "/") && !strings.HasSuffix(target, "/") {
+		target += "/"
+	}
+	if base != "/" && target != base && !strings.HasPrefix(target, base+"/") {
+		return "", failure("PERMISSION_DENIED", "View path escapes declared backend route")
+	}
+	return target, nil
 }
 
 // --- Scoped files & CAS revision-file helper ---
