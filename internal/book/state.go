@@ -169,11 +169,43 @@ func readBookMetaFromDir(dir string) BookMeta {
 	return BookMeta{Title: filepath.Base(dir)}
 }
 
+type cachedBookMeta struct {
+	raw  []byte
+	meta BookMeta
+}
+
+var (
+	bookMetaCacheMu sync.RWMutex
+	bookMetaCache   = map[string]cachedBookMeta{}
+)
+
 func (s *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
+	metaPath := filepath.Join(stateRoot, "meta.json")
+	if data, err := os.ReadFile(metaPath); err == nil {
+		bookMetaCacheMu.RLock()
+		cached, hit := bookMetaCache[metaPath]
+		bookMetaCacheMu.RUnlock()
+		if hit && bytes.Equal(data, cached.raw) {
+			return cached.meta, nil
+		}
+		var meta BookMeta
+		if err := json.Unmarshal(data, &meta); err != nil {
+			return BookMeta{}, fmt.Errorf("decode Book metadata: %w", err)
+		}
+		bookMetaCacheMu.Lock()
+		if len(bookMetaCache) >= 256 {
+			clear(bookMetaCache)
+		}
+		bookMetaCache[metaPath] = cachedBookMeta{raw: data, meta: meta}
+		bookMetaCacheMu.Unlock()
+		return meta, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return BookMeta{}, fmt.Errorf("read Book metadata: %w", err)
+	}
 	if err := s.MigrateLegacy(contentRoot, stateRoot); err != nil {
 		return BookMeta{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(stateRoot, "meta.json"))
+	data, err := os.ReadFile(metaPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return readBookMetaFromDir(contentRoot), nil
 	}
@@ -184,6 +216,12 @@ func (s *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return BookMeta{}, fmt.Errorf("decode Book metadata: %w", err)
 	}
+	bookMetaCacheMu.Lock()
+	if len(bookMetaCache) >= 256 {
+		clear(bookMetaCache)
+	}
+	bookMetaCache[metaPath] = cachedBookMeta{raw: data, meta: meta}
+	bookMetaCacheMu.Unlock()
 	return meta, nil
 }
 
@@ -361,8 +399,8 @@ func (s *State) HasState() bool {
 			return true
 		}
 	}
-	items, err := lore.NewStore(s.workspace).List()
-	return err == nil && len(items) > 0
+	has, err := lore.NewStore(s.workspace).HasItems()
+	return err == nil && has
 }
 
 func (s *State) ensureIdeasFile() error {

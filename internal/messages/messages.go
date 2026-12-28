@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,14 +88,60 @@ type stateFile struct {
 
 func NewService(novaDir string) *Service { return &Service{novaDir: novaDir} }
 
+type cachedChangelogEntry struct {
+	path        string
+	size        int64
+	modTimeNano int64
+	locale      string
+	messages    []Message
+}
+
+var (
+	changelogCacheMu sync.RWMutex
+	changelogCache   = map[string]cachedChangelogEntry{}
+)
+
 // ChangelogForLocale returns parsed changelog messages for the locale without
 // applying read state.
 func (s *Service) ChangelogForLocale(locale string) ([]Message, error) {
-	content, err := s.ReadChangelog()
-	if err != nil {
-		return nil, err
+	path := s.resolveChangelogPath()
+	if path == "" {
+		return nil, nil
 	}
-	return parseChangelog(content, locale, maxChangelogMessages), nil
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read changelog failed: %w", err)
+	}
+	cacheKey := path + "\x00" + locale
+	changelogCacheMu.RLock()
+	if cached, ok := changelogCache[cacheKey]; ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+		out := slices.Clone(cached.messages)
+		changelogCacheMu.RUnlock()
+		return out, nil
+	}
+	changelogCacheMu.RUnlock()
+
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read changelog failed: %w", err)
+	}
+	parsed := parseChangelog(string(data), locale, maxChangelogMessages)
+	changelogCacheMu.Lock()
+	if len(changelogCache) >= 16 {
+		clear(changelogCache)
+	}
+	changelogCache[cacheKey] = cachedChangelogEntry{
+		path: path, size: info.Size(), modTimeNano: info.ModTime().UnixNano(),
+		locale: locale, messages: slices.Clone(parsed),
+	}
+	changelogCacheMu.Unlock()
+	return parsed, nil
 }
 
 // ReadState returns the persisted read state (message id -> read time).

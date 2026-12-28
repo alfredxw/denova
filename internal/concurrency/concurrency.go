@@ -22,7 +22,7 @@ type KeyedLock struct {
 }
 
 type lockEntry struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	refs int
 }
 
@@ -33,7 +33,7 @@ func NewKeyedLock(keyFunc KeyFunc) *KeyedLock {
 	return &KeyedLock{entries: make(map[string]*lockEntry), keyFunc: keyFunc}
 }
 
-func (l *KeyedLock) Lock(key string) func() {
+func (l *KeyedLock) acquire(key string) (string, *lockEntry) {
 	key = l.keyFunc(key)
 	l.mu.Lock()
 	e := l.entries[key]
@@ -43,15 +43,32 @@ func (l *KeyedLock) Lock(key string) func() {
 	}
 	e.refs++
 	l.mu.Unlock()
+	return key, e
+}
 
+func (l *KeyedLock) release(key string, e *lockEntry) {
+	l.mu.Lock()
+	if e.refs--; e.refs == 0 {
+		delete(l.entries, key)
+	}
+	l.mu.Unlock()
+}
+
+func (l *KeyedLock) Lock(key string) func() {
+	key, e := l.acquire(key)
 	e.mu.Lock()
 	return func() {
 		e.mu.Unlock()
-		l.mu.Lock()
-		if e.refs--; e.refs == 0 {
-			delete(l.entries, key)
-		}
-		l.mu.Unlock()
+		l.release(key, e)
+	}
+}
+
+func (l *KeyedLock) RLock(key string) func() {
+	key, e := l.acquire(key)
+	e.mu.RLock()
+	return func() {
+		e.mu.RUnlock()
+		l.release(key, e)
 	}
 }
 

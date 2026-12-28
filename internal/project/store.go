@@ -29,10 +29,12 @@ type migrationReceipt struct {
 }
 
 type preparedProjectStore struct {
-	layout        Layout
-	storeDirName  string
-	receipt       string
-	bookMetaReady bool
+	layout             Layout
+	storeDirName       string
+	receipt            string
+	receiptSize        int64
+	receiptModTimeNano int64
+	bookMetaReady      bool
 }
 
 func (r *Registry) Layout(record Record) (Layout, error) {
@@ -49,6 +51,33 @@ func (r *Registry) Layout(record Record) (Layout, error) {
 	if err != nil {
 		return Layout{}, err
 	}
+	r.storeMu.Lock()
+	prepared, ok := r.preparedStores[record.ID]
+	r.storeMu.Unlock()
+	if ok && prepared.layout.Type == record.Type && prepared.storeDirName == record.StoreDirName && prepared.layout.ContentRoot == workspace {
+		return prepared.layout, nil
+	}
+	return r.buildLayout(record, workspace)
+}
+
+func (r *Registry) layoutUnlocked(record Record) (Layout, error) {
+	if r == nil || strings.TrimSpace(r.denovaDir) == "" {
+		return Layout{}, fmt.Errorf("Denova data directory is required")
+	}
+	if err := ValidateID(record.ID); err != nil {
+		return Layout{}, err
+	}
+	if err := validateStoreDirName(record.StoreDirName); err != nil {
+		return Layout{}, err
+	}
+	workspace, err := r.resolveLocation(record.Location)
+	if err != nil {
+		return Layout{}, err
+	}
+	return r.buildLayout(record, workspace)
+}
+
+func (r *Registry) buildLayout(record Record, workspace string) (Layout, error) {
 	paths := []string{storeDirectoryName + "/" + record.StoreDirName}
 	if record.Location.Kind == LocationManaged && record.Location.Path != "." {
 		paths = append(paths, record.Location.Path)
@@ -72,7 +101,23 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 		prepared.storeDirName == record.StoreDirName {
 		if workspace, err := r.resolveLocation(record.Location); err == nil && workspace == prepared.layout.ContentRoot {
 			receiptPath := filepath.Join(prepared.layout.StoreRoot, "migration.json")
-			if raw, err := os.ReadFile(receiptPath); err == nil && string(raw) == prepared.receipt {
+			if info, err := os.Stat(receiptPath); err == nil &&
+				prepared.receiptSize > 0 &&
+				info.Size() == prepared.receiptSize &&
+				info.ModTime().UnixNano() == prepared.receiptModTimeNano {
+				if record.Type != TypeBook || prepared.bookMetaReady {
+					return prepared.layout, nil
+				}
+				if err := r.prepareBookStore(prepared.layout); err == nil {
+					prepared.bookMetaReady = true
+					r.preparedStores[record.ID] = prepared
+					return prepared.layout, nil
+				}
+			} else if raw, err := os.ReadFile(receiptPath); err == nil && string(raw) == prepared.receipt {
+				if info, statErr := os.Stat(receiptPath); statErr == nil {
+					prepared.receiptSize, prepared.receiptModTimeNano = info.Size(), info.ModTime().UnixNano()
+					r.preparedStores[record.ID] = prepared
+				}
 				if record.Type != TypeBook || prepared.bookMetaReady {
 					return prepared.layout, nil
 				}
@@ -85,7 +130,7 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 		}
 	}
 
-	layout, err := r.Layout(record)
+	layout, err := r.layoutUnlocked(record)
 	if err != nil {
 		return Layout{}, err
 	}
@@ -134,9 +179,14 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 	if r.preparedStores == nil {
 		r.preparedStores = make(map[string]preparedProjectStore)
 	}
+	var receiptSize, receiptModTimeNano int64
+	if info, statErr := os.Stat(receiptPath); statErr == nil {
+		receiptSize, receiptModTimeNano = info.Size(), info.ModTime().UnixNano()
+	}
 	r.preparedStores[layout.ProjectID] = preparedProjectStore{
 		layout: layout, storeDirName: record.StoreDirName,
-		receipt: string(raw), bookMetaReady: record.Type == TypeBook,
+		receipt: string(raw), receiptSize: receiptSize, receiptModTimeNano: receiptModTimeNano,
+		bookMetaReady: record.Type == TypeBook,
 	}
 	return layout, nil
 }

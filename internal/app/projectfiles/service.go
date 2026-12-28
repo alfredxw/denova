@@ -19,6 +19,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"denova/internal/assetstore"
 	"denova/internal/book"
 	"denova/internal/book/lore"
 	"denova/internal/portablepath"
@@ -177,6 +178,7 @@ type (
 		Partial     bool
 		NotModified bool
 		InvalidRange bool
+		Immutable   bool
 	}
 	ServiceOption func(*Service)
 	Service       struct {
@@ -272,6 +274,7 @@ func (s *Service) ReadAssetConditional(_ context.Context, projectID, path, ifNon
 	}
 	totalSize := int(info.Size())
 	etag := fmt.Sprintf(`W/"%d-%d"`, info.Size(), info.ModTime().UnixNano())
+	immutable := assetstore.IsManaged(rel)
 	cacheKey := rt.layout.ContentRoot + "\x00" + rel
 
 	s.assetMetaMu.Lock()
@@ -281,14 +284,14 @@ func (s *Service) ReadAssetConditional(_ context.Context, projectID, path, ifNon
 		hit = false
 	}
 
-	if hit {
+	serveFromFile := func(contentType string, head []byte) (AssetResponse, error) {
 		if len(rangeHeader) == 0 && strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == etag {
-			return AssetResponse{ContentType: cached.contentType, ETag: etag, TotalSize: totalSize, NotModified: true}, nil
+			return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: totalSize, NotModified: true, Immutable: immutable}, nil
 		}
 		if len(rangeHeader) > 0 && parseRange != nil {
 			start, end, rangeErr := parseRange(rangeHeader, totalSize)
 			if rangeErr != nil {
-				return AssetResponse{ContentType: cached.contentType, ETag: etag, TotalSize: totalSize, InvalidRange: true}, nil
+				return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: totalSize, InvalidRange: true, Immutable: immutable}, nil
 			}
 			length := end - start + 1
 			buf := make([]byte, length)
@@ -299,31 +302,51 @@ func (s *Service) ReadAssetConditional(_ context.Context, projectID, path, ifNon
 				return AssetResponse{}, err
 			}
 			return AssetResponse{
-				Data: buf, ContentType: cached.contentType, ETag: etag,
-				TotalSize: totalSize, RangeStart: start, RangeEnd: end, Partial: true,
+				Data: buf, ContentType: contentType, ETag: etag,
+				TotalSize: totalSize, RangeStart: start, RangeEnd: end, Partial: true, Immutable: immutable,
 			}, nil
 		}
 		buf := make([]byte, totalSize)
-		if _, err := io.ReadFull(file, buf); err != nil {
-			return AssetResponse{}, err
+		offset := copy(buf, head)
+		if offset < totalSize {
+			if _, err := io.ReadFull(file, buf[offset:]); err != nil {
+				return AssetResponse{}, err
+			}
 		}
-		return AssetResponse{Data: buf, ContentType: cached.contentType, ETag: etag, TotalSize: totalSize}, nil
+		return AssetResponse{Data: buf, ContentType: contentType, ETag: etag, TotalSize: totalSize, Immutable: immutable}, nil
+	}
+
+	if hit {
+		return serveFromFile(cached.contentType, nil)
 	}
 
 	// First access for this file stamp: validate portable path & media format.
 	if err := portablepath.CheckPath(rt.layout.ContentRoot, rel); err != nil {
 		return AssetResponse{}, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxAssetBytes+1))
-	if err != nil {
-		return AssetResponse{}, err
+	// Sniff the header first so previewable images never read up to 64 MiB just
+	// to answer a 304 Not Modified or small byte-range request.
+	headLen := min(totalSize, 4096)
+	head := make([]byte, headLen)
+	if headLen > 0 {
+		if _, err := io.ReadFull(file, head); err != nil {
+			return AssetResponse{}, err
+		}
 	}
-	if len(data) > maxAssetBytes {
-		return AssetResponse{}, fmt.Errorf("project asset %q exceeds %d bytes", rel, maxAssetBytes)
-	}
-	contentType := detectMIMEType(rel, data)
+	contentType := detectMIMEType(rel, head)
+	var fullData []byte
 	if !isPreviewableImageMIME(contentType) {
-		mimeType, _, err := lore.MaterialFormat(data)
+		rest, err := io.ReadAll(io.LimitReader(file, int64(maxAssetBytes-len(head))+1))
+		if err != nil {
+			return AssetResponse{}, err
+		}
+		fullData = make([]byte, len(head)+len(rest))
+		copy(fullData, head)
+		copy(fullData[len(head):], rest)
+		if len(fullData) > maxAssetBytes {
+			return AssetResponse{}, fmt.Errorf("project asset %q exceeds %d bytes", rel, maxAssetBytes)
+		}
+		mimeType, _, err := lore.MaterialFormat(fullData)
 		if err != nil || !strings.HasPrefix(mimeType, "audio/") {
 			return AssetResponse{}, fmt.Errorf("project asset %q is not a previewable image or supported audio file", rel)
 		}
@@ -338,20 +361,23 @@ func (s *Service) ReadAssetConditional(_ context.Context, projectID, path, ifNon
 	s.assetMeta[cacheKey] = cachedAssetMeta{size: info.Size(), modTimeNano: info.ModTime().UnixNano(), contentType: contentType}
 	s.assetMetaMu.Unlock()
 
+	if fullData == nil {
+		return serveFromFile(contentType, head)
+	}
 	if len(rangeHeader) == 0 && strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == etag {
-		return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(data), NotModified: true}, nil
+		return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(fullData), NotModified: true, Immutable: immutable}, nil
 	}
 	if len(rangeHeader) > 0 && parseRange != nil {
-		start, end, rangeErr := parseRange(rangeHeader, len(data))
+		start, end, rangeErr := parseRange(rangeHeader, len(fullData))
 		if rangeErr != nil {
-			return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(data), InvalidRange: true}, nil
+			return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(fullData), InvalidRange: true, Immutable: immutable}, nil
 		}
 		return AssetResponse{
-			Data: data[start : end+1], ContentType: contentType, ETag: etag,
-			TotalSize: len(data), RangeStart: start, RangeEnd: end, Partial: true,
+			Data: fullData[start : end+1], ContentType: contentType, ETag: etag,
+			TotalSize: len(fullData), RangeStart: start, RangeEnd: end, Partial: true, Immutable: immutable,
 		}, nil
 	}
-	return AssetResponse{Data: data, ContentType: contentType, ETag: etag, TotalSize: len(data)}, nil
+	return AssetResponse{Data: fullData, ContentType: contentType, ETag: etag, TotalSize: len(fullData), Immutable: immutable}, nil
 }
 
 // ResolveHostPath converts a project-relative tree item into an existing host path.

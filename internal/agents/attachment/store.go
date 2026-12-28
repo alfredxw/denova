@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"denova/internal/portablepath"
 
@@ -184,25 +185,104 @@ func CopyToScope(stateRoot string, sourceScope, targetScope Scope, relPath strin
 	return targetRel, nil
 }
 
+type cachedAttachmentMeta struct {
+	path        string
+	size        int64
+	modTimeNano int64
+	mediaType   string
+	sha256      string
+}
+
+var (
+	attachmentMetaMu    sync.RWMutex
+	attachmentMetaCache = map[string]cachedAttachmentMeta{}
+)
+
+const maxCachedAttachmentMeta = 512
+
+func attachmentCacheKey(stateRoot string, scope Scope, attachmentID string) string {
+	return stateRoot + "\x00" + scope.Kind + "\x00" + scope.ID + "\x00" + attachmentID
+}
+
 func RemoveScope(stateRoot string, scope Scope) error {
 	if strings.TrimSpace(stateRoot) == "" || strings.TrimSpace(scope.Kind) == "" || strings.TrimSpace(scope.ID) == "" {
 		return nil
 	}
+	prefix := strings.TrimSpace(stateRoot) + "\x00" + strings.TrimSpace(scope.Kind) + "\x00" + strings.TrimSpace(scope.ID) + "\x00"
+	attachmentMetaMu.Lock()
+	for k := range attachmentMetaCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(attachmentMetaCache, k)
+		}
+	}
+	attachmentMetaMu.Unlock()
 	return os.RemoveAll(filepath.Join(stateRoot, "attachments", "v1", scopeKey(scope)))
 }
 
-func ReadImage(stateRoot string, scope Scope, attachmentID string) (Image, error) {
+// ConditionalImage extends Image with ETag revalidation metadata.
+type ConditionalImage struct {
+	Image
+	NotModified bool
+}
+
+// ReadImageConditional serves attachment images using cached file metadata so
+// matching If-None-Match requests return 304 without reading file bytes or re-hashing.
+func ReadImageConditional(stateRoot string, scope Scope, attachmentID, ifNoneMatch string) (ConditionalImage, error) {
 	stateRoot, scope.Kind, scope.ID, attachmentID = strings.TrimSpace(stateRoot), strings.TrimSpace(scope.Kind), strings.TrimSpace(scope.ID), strings.TrimSpace(attachmentID)
 	if stateRoot == "" || scope.ID == "" || (scope.Kind != "session" && scope.Kind != "story") || !validAttachmentID(attachmentID) {
-		return Image{}, ErrImageNotFound
+		return ConditionalImage{}, ErrImageNotFound
 	}
+	cacheKey := attachmentCacheKey(stateRoot, scope, attachmentID)
+	attachmentMetaMu.RLock()
+	cached, ok := attachmentMetaCache[cacheKey]
+	attachmentMetaMu.RUnlock()
+	if ok {
+		if info, err := os.Stat(cached.path); err == nil && info.Mode().IsRegular() && info.Size() == cached.size && info.ModTime().UnixNano() == cached.modTimeNano {
+			if strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == `"`+cached.sha256+`"` {
+				return ConditionalImage{Image: Image{MediaType: cached.mediaType, SHA256: cached.sha256}, NotModified: true}, nil
+			}
+			data, err := os.ReadFile(cached.path)
+			if err != nil {
+				return ConditionalImage{}, fmt.Errorf("read attachment image: %w", err)
+			}
+			return ConditionalImage{Image: Image{Data: data, MediaType: cached.mediaType, SHA256: cached.sha256}}, nil
+		}
+	}
+	img, filePath, info, err := readImageFromDisk(stateRoot, scope, attachmentID)
+	if err != nil {
+		return ConditionalImage{}, err
+	}
+	attachmentMetaMu.Lock()
+	if len(attachmentMetaCache) >= maxCachedAttachmentMeta {
+		clear(attachmentMetaCache)
+	}
+	attachmentMetaCache[cacheKey] = cachedAttachmentMeta{
+		path: filePath, size: info.Size(), modTimeNano: info.ModTime().UnixNano(),
+		mediaType: img.MediaType, sha256: img.SHA256,
+	}
+	attachmentMetaMu.Unlock()
+	if strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == `"`+img.SHA256+`"` {
+		return ConditionalImage{Image: Image{MediaType: img.MediaType, SHA256: img.SHA256}, NotModified: true}, nil
+	}
+	return ConditionalImage{Image: img}, nil
+}
+
+func ReadImage(stateRoot string, scope Scope, attachmentID string) (Image, error) {
+	res, err := ReadImageConditional(stateRoot, scope, attachmentID, "")
+	if err != nil {
+		return Image{}, err
+	}
+	return res.Image, nil
+}
+
+func readImageFromDisk(stateRoot string, scope Scope, attachmentID string) (Image, string, os.FileInfo, error) {
 	scopeRoot := filepath.Join(stateRoot, "attachments", "v1", scopeKey(scope))
 	cmdDirs, err := os.ReadDir(scopeRoot)
 	if errors.Is(err, os.ErrNotExist) {
-		return Image{}, ErrImageNotFound
+		return Image{}, "", nil, ErrImageNotFound
 	}
 	if err != nil {
-		return Image{}, fmt.Errorf("read attachment scope: %w", err)
+		return Image{}, "", nil, fmt.Errorf("read attachment scope: %w", err)
 	}
 	for _, cmdDir := range cmdDirs {
 		if !cmdDir.IsDir() || cmdDir.Type()&os.ModeSymlink != 0 {
@@ -211,7 +291,7 @@ func ReadImage(stateRoot string, scope Scope, attachmentID string) (Image, error
 		cmdPath := filepath.Join(scopeRoot, cmdDir.Name())
 		files, err := os.ReadDir(cmdPath)
 		if err != nil {
-			return Image{}, fmt.Errorf("read attachment command directory: %w", err)
+			return Image{}, "", nil, fmt.Errorf("read attachment command directory: %w", err)
 		}
 		for _, f := range files {
 			if f.IsDir() || f.Type()&os.ModeSymlink != 0 || strings.TrimSuffix(f.Name(), filepath.Ext(f.Name())) != attachmentID {
@@ -219,24 +299,25 @@ func ReadImage(stateRoot string, scope Scope, attachmentID string) (Image, error
 			}
 			info, err := f.Info()
 			if err != nil {
-				return Image{}, fmt.Errorf("inspect attachment image: %w", err)
+				return Image{}, "", nil, fmt.Errorf("inspect attachment image: %w", err)
 			}
 			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxFileBytes {
-				return Image{}, ErrImagePreviewDisabled
+				return Image{}, "", nil, ErrImagePreviewDisabled
 			}
-			data, err := os.ReadFile(filepath.Join(cmdPath, f.Name()))
+			filePath := filepath.Join(cmdPath, f.Name())
+			data, err := os.ReadFile(filePath)
 			if err != nil {
-				return Image{}, fmt.Errorf("read attachment image: %w", err)
+				return Image{}, "", nil, fmt.Errorf("read attachment image: %w", err)
 			}
 			mediaType := http.DetectContentType(data)
 			if !agentschema.IsNativeImageMediaType(mediaType) {
-				return Image{}, ErrImagePreviewDisabled
+				return Image{}, "", nil, ErrImagePreviewDisabled
 			}
 			digest := sha256.Sum256(data)
-			return Image{Data: data, MediaType: mediaType, SHA256: hex.EncodeToString(digest[:])}, nil
+			return Image{Data: data, MediaType: mediaType, SHA256: hex.EncodeToString(digest[:])}, filePath, info, nil
 		}
 	}
-	return Image{}, ErrImageNotFound
+	return Image{}, "", nil, ErrImageNotFound
 }
 
 func decodeUpload(upload Upload, commandID string, index int) (agentschema.Attachment, []byte, error) {

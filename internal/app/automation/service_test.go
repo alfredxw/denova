@@ -261,3 +261,52 @@ func TestProjectTasksAndCatalogSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestTriggerDeliveryFailurePreservesWatermarkAndStopsRefiring(t *testing.T) {
+	root, loc, rt := newTestProjectRuntime(t)
+	mustOK(t, os.WriteFile(filepath.Join(loc.Workspace, "chapters", "ch00001-start.md"), []byte("# Ch1\nProse content.\n"), 0o644))
+	var deliverAttempts, semanticCalls atomic.Int32
+	svc := NewService(&stubHost{
+		catalog:   Catalog{DataDir: root, Projects: []automation.ProjectLocation{loc}},
+		runtimeFn: func(context.Context, automation.ExecutionTarget) (Runtime, error) { return rt, nil },
+		acceptFn: func(context.Context, ProjectConversationTurn) (ProjectConversationExecution, error) {
+			deliverAttempts.Add(1)
+			return nil, errors.New("provider auth expired")
+		},
+	})
+	svc.semanticEvaluator = func(context.Context, *config.Config, string) (string, error) {
+		semanticCalls.Add(1)
+		return `{"matched":true,"confidence":0.95,"title":"Matched","reason":"Found","evidence_refs":["chapters/ch00001-start.md"]}`, nil
+	}
+
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	_, err := svc.Create(automation.TaskDefinition{
+		Scope: automation.ScopeWorkspace, Target: workspaceTarget("proj-1", ""),
+		Enabled: true, Name: "AllTriggers", Template: automation.TemplateCustomPrompt, Prompt: "Check",
+		Triggers: []automation.TriggerDefinition{
+			{ID: "sched_1", Type: automation.TriggerSchedule, Enabled: true, Schedule: automation.Schedule{Kind: "daily", Hour: 9, Minute: 0}},
+			{ID: "batch_1", Type: automation.TriggerChapterBatch, Enabled: true, ChapterBatchSize: 1},
+			{ID: "sem_1", Type: automation.TriggerSemantic, Enabled: true, SemanticCondition: "Any chapter", ChapterBatchSize: 1},
+		},
+	})
+	mustOK(t, err)
+
+	svc.processTriggersMatching(t.Context(), &rt, "", now, "scheduler", nil)
+	svc.processTriggersMatching(t.Context(), &rt, "", now.Add(time.Minute), "scheduler", nil)
+
+	if got := deliverAttempts.Load(); got != 3 {
+		t.Fatalf("delivery attempts = %d, want 3 (no refire after delivery failure)", got)
+	}
+	if got := semanticCalls.Load(); got != 1 {
+		t.Fatalf("semantic evaluator calls = %d, want 1", got)
+	}
+	store := automation.NewProjectStore(root, rt.ProjectID, rt.Workspace, rt.StateRoot)
+	tasks, err := store.List()
+	mustOK(t, err)
+	for _, id := range []string{"sched_1", "batch_1", "sem_1"} {
+		wm := tasks[0].TriggerWatermarks[id]
+		if wm.LastFiredAt.IsZero() || wm.LastError == "" {
+			t.Fatalf("trigger %s watermark lost fired state or error: %+v", id, wm)
+		}
+	}
+}

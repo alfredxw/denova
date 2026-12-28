@@ -95,12 +95,18 @@ func (w *fseventsWatcher) runSafely() {
 					}
 					continue
 				}
+				logical := w.logicalPath(ev.Path)
+				if rel, err := filepath.Rel(w.root, logical); err == nil {
+					if rel = normalizeRelativePath(rel); rel == "" || isIgnoredPath(rel) {
+						continue
+					}
+				}
 				op := fsnotifyOperation(ev)
 				if op == 0 {
 					continue
 				}
 				select {
-				case w.events <- fsnotify.Event{Name: w.logicalPath(ev.Path), Op: op}:
+				case w.events <- fsnotify.Event{Name: logical, Op: op}:
 				case <-w.done:
 					return
 				}

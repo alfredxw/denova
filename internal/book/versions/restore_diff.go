@@ -205,7 +205,7 @@ func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, 
 				missingInWorkspace = false
 				unmanagedOverwrites = append(unmanagedOverwrites, p)
 				if info.Mode().IsRegular() && info.Size() <= MaxVersionFileBytes {
-					if data, readErr := os.ReadFile(filepath.Join(s.workspace, filepath.FromSlash(p))); readErr == nil {
+					if data, readErr := readFilePrefix(filepath.Join(s.workspace, filepath.FromSlash(p)), 8192); readErr == nil {
 						text = isTextBytes(data)
 					}
 				} else {
@@ -216,18 +216,40 @@ func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, 
 			}
 		}
 		if cok {
-			if data, err := os.ReadFile(cf.Abs); err == nil {
+			if data, err := readFilePrefix(cf.Abs, 8192); err == nil {
 				text = isTextBytes(data)
 			}
 		}
 		if text && tok {
-			if data, err := readBlobBytes(repo, tf.Hash); err == nil {
+			if data, err := readBlobPrefix(repo, tf.Hash, 8192); err == nil {
 				text = isTextBytes(data)
 			}
 		}
 		changes = append(changes, VersionRestoreChange{Path: p, Status: status, Text: text, Binary: !text, MissingInVersion: !tok, MissingInWorkspace: missingInWorkspace})
 	}
 	return changes, unmanagedOverwrites, nil
+}
+
+func readFilePrefix(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func readBlobPrefix(repo *git.Repository, hash string, maxBytes int64) ([]byte, error) {
+	blob, err := repo.BlobObject(plumbing.NewHash(hash))
+	if err != nil {
+		return nil, err
+	}
+	rc, err := blob.Reader()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, maxBytes))
 }
 
 type managedRestoreEntry struct {

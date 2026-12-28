@@ -79,7 +79,7 @@ func Read(ctx context.Context, path string) (Snapshot, error) {
 	if strings.TrimSpace(path) == "" {
 		return Snapshot{}, errors.New("revision file path is empty")
 	}
-	unlock := mutationLocks.Lock(path)
+	unlock := mutationLocks.RLock(path)
 	defer unlock()
 	if err := nonNilContext(ctx).Err(); err != nil {
 		return Snapshot{}, err

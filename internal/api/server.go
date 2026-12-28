@@ -78,15 +78,22 @@ func NewServerWithListener(application *app.App, port string, listener net.Liste
 	accessGate.registerRoutes(h)
 	// Exclude SSE streams and already-compressed binary/range endpoints from gzip
 	// so events flush immediately and images/audio/archives never waste CPU or break 206 ranges.
-	h.Use(hertzgzip.Gzip(gzip.BestSpeed, hertzgzip.WithExcludedPathRegexes([]string{
-		`^/api/.*/stream(?:\?.*)?$`,
-		`^/api/(?:chat|interactive/chat|projects/[^/]+/(?:agent-chat/chat|events)|workspace/events)(?:\?.*)?$`,
-		`^/api/books/cover(?:\?.*)?$`,
-		`^/api/projects/[^/]+/(?:files/asset|attachments/[^/]+)(?:\?.*)?$`,
-		`^/api/speech(?:\?.*)?$`,
-		`^/api/platform/manage/.*(?:/cover|/archive|/export|/content)(?:\?.*)?$`,
-		`^/api/resource-exchange/(?:exports|backups)/[^/]+/download(?:\?.*)?$`,
-	})))
+	h.Use(hertzgzip.Gzip(gzip.BestSpeed,
+		hertzgzip.WithExcludedExtensions([]string{
+			".png", ".gif", ".jpeg", ".jpg", ".webp", ".ico",
+			".woff2", ".woff", ".mp3", ".mp4", ".wav", ".ogg",
+			".zip", ".gz", ".br", ".zst", ".pdf",
+		}),
+		hertzgzip.WithExcludedPathRegexes([]string{
+			`^/api/.*/stream(?:\?.*)?$`,
+			`^/api/(?:chat|interactive/chat|projects/[^/]+/(?:agent-chat/chat|events)|workspace/events)(?:\?.*)?$`,
+			`^/api/books/cover(?:\?.*)?$`,
+			`^/api/projects/[^/]+/(?:files/asset|attachments/[^/]+)(?:\?.*)?$`,
+			`^/api/speech(?:\?.*)?$`,
+			`^/api/platform/manage/.*(?:/cover|/archive|/export|/content)(?:\?.*)?$`,
+			`^/api/resource-exchange/(?:export|(?:exports|backups)/[^/]+/download)(?:\?.*)?$`,
+		}),
+	))
 	// Error envelopes must be correlated before gzip compresses the body.
 	h.Use(errorEnvelopeMiddleware)
 

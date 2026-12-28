@@ -597,9 +597,22 @@ func (s *Service) clearDeferred(taskKey, runID string) {
 	s.deferredMu.Unlock()
 }
 
+func automationRunNeedsProjection(run automation.RunRecord) bool {
+	if !run.FinishedAt.IsZero() {
+		switch run.Status {
+		case automation.RunStatusSuccess, automation.RunStatusAborted:
+			return false
+		case automation.RunStatusFailed:
+			if run.Error != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s *Service) projectRun(ctx context.Context, rt *Runtime, task automation.Task, run automation.RunRecord) automation.RunRecord {
-	if (run.Status == automation.RunStatusFailed && run.Error != "" && !run.FinishedAt.IsZero()) ||
-		s.host == nil || rt == nil || strings.TrimSpace(run.TurnID) == "" {
+	if !automationRunNeedsProjection(run) || s.host == nil || rt == nil || strings.TrimSpace(run.TurnID) == "" {
 		return run
 	}
 	if view, found, err := s.host.ProjectConversationRun(ctx, *rt, task, run); err == nil && found {
@@ -633,6 +646,17 @@ func (s *Service) projectTasks(tasks []automation.Task, err error) ([]automation
 			t.RecentRuns, t.LastRun = out, &out[0]
 		}
 		if len(t.RecentRuns) == 0 && t.LastRun == nil {
+			continue
+		}
+		needsProjection := false
+		for j := range t.RecentRuns {
+			if !(hasDef && t.RecentRuns[j].Status == automation.RunStatusQueued && t.RecentRuns[j].ID == def.run.ID) &&
+				automationRunNeedsProjection(t.RecentRuns[j]) {
+				needsProjection = true
+				break
+			}
+		}
+		if !needsProjection {
 			continue
 		}
 		rt, ok := runtimes[t.Target.ProjectID]
@@ -686,11 +710,11 @@ func (s *Service) processTriggersMatching(ctx context.Context, rt *Runtime, only
 			if !tr.Enabled || tr.Type == automation.TriggerManual || (include != nil && !include(tr)) {
 				continue
 			}
-			item, err := s.evaluateAndFireTrigger(ctx, rt, store, now, task, tr)
+			wm := task.TriggerWatermarks[tr.ID]
+			item, err := s.evaluateAndFireTrigger(ctx, rt, store, now, task, tr, &wm)
 			if err != nil {
 				slog.WarnContext(ctx, "[automation-trigger] trigger evaluation failed; continuing sibling triggers",
 					"source", source, "project_id", rt.ProjectID, "task_id", task.ID, "trigger_id", tr.ID, "type", tr.Type, "err", err)
-				wm := task.TriggerWatermarks[tr.ID]
 				wm.LastCheckedAt, wm.LastError = now, trimForTriggerSnippet(err.Error(), 500)
 				_ = store.UpdateWatermark(automationTaskStoreID(task), tr.ID, wm)
 				continue
@@ -703,22 +727,23 @@ func (s *Service) processTriggersMatching(ctx context.Context, rt *Runtime, only
 	return items
 }
 
-func (s *Service) evaluateAndFireTrigger(ctx context.Context, rt *Runtime, store *automation.Store, now time.Time, task automation.Task, tr automation.TriggerDefinition) (automation.TriggerInboxItem, error) {
-	wm := task.TriggerWatermarks[tr.ID]
+func (s *Service) evaluateAndFireTrigger(ctx context.Context, rt *Runtime, store *automation.Store, now time.Time, task automation.Task, tr automation.TriggerDefinition, wm *automation.TriggerWatermark) (automation.TriggerInboxItem, error) {
+	next := *wm
 	switch tr.Type {
 	case automation.TriggerSchedule:
-		last := wm.LastFiredAt
+		last := next.LastFiredAt
 		if last.IsZero() && task.LastRun != nil {
 			last = task.LastRun.StartedAt
 		}
 		slot := automation.ScheduleSlot(now, tr.Schedule)
-		if slot == wm.LastScheduleSlot || !automation.ScheduleDue(now, last, tr.Schedule) {
+		if slot == next.LastScheduleSlot || !automation.ScheduleDue(now, last, tr.Schedule) {
 			return automation.TriggerInboxItem{}, nil
 		}
-		wm.LastCheckedAt, wm.LastFiredAt, wm.LastScheduleSlot, wm.LastError = now, now, slot, ""
-		if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, wm); err != nil {
+		next.LastCheckedAt, next.LastFiredAt, next.LastScheduleSlot, next.LastError = now, now, slot, ""
+		if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, next); err != nil {
 			return automation.TriggerInboxItem{}, err
 		}
+		*wm = next
 		return s.fireMatchedTrigger(ctx, rt, store, task, tr, automation.TriggerSchedule,
 			fmt.Sprintf("%s scheduled trigger", task.Name),
 			fmt.Sprintf("Schedule %s is due at %s.", tr.Schedule.Kind, now.Local().Format(book.DisplayTimeFormat)),
@@ -726,14 +751,15 @@ func (s *Service) evaluateAndFireTrigger(ctx context.Context, rt *Runtime, store
 
 	case automation.TriggerChapterBatch:
 		batch, ready, err := currentChapterBatch(rt, tr, false)
-		if err != nil || !ready || batch.Number < wm.LastChapterBatch ||
-			(batch.Number == wm.LastChapterBatch && slices.Equal(batch.Paths, wm.LastBatchPaths)) {
+		if err != nil || !ready || batch.Number < next.LastChapterBatch ||
+			(batch.Number == next.LastChapterBatch && slices.Equal(batch.Paths, next.LastBatchPaths)) {
 			return automation.TriggerInboxItem{}, err
 		}
-		wm.LastCheckedAt, wm.LastFiredAt, wm.LastChapterBatch, wm.LastBatchPaths, wm.LastError = now, now, batch.Number, batch.Paths, ""
-		if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, wm); err != nil {
+		next.LastCheckedAt, next.LastFiredAt, next.LastChapterBatch, next.LastBatchPaths, next.LastError = now, now, batch.Number, batch.Paths, ""
+		if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, next); err != nil {
 			return automation.TriggerInboxItem{}, err
 		}
+		*wm = next
 		return s.fireMatchedTrigger(ctx, rt, store, task, tr, automation.TriggerChapterBatch,
 			fmt.Sprintf("%s reached chapter batch %d", task.Name, batch.Number),
 			fmt.Sprintf("Chapter batch %d is ready: %d non-empty chapters reached at %s.", batch.Number, batch.End, now.Local().Format(book.DisplayTimeFormat)),
@@ -746,7 +772,7 @@ func (s *Service) evaluateAndFireTrigger(ctx context.Context, rt *Runtime, store
 	}
 }
 
-func (s *Service) runSemanticTrigger(ctx context.Context, rt *Runtime, store *automation.Store, now time.Time, task automation.Task, tr automation.TriggerDefinition, wm automation.TriggerWatermark) (automation.TriggerInboxItem, error) {
+func (s *Service) runSemanticTrigger(ctx context.Context, rt *Runtime, store *automation.Store, now time.Time, task automation.Task, tr automation.TriggerDefinition, wm *automation.TriggerWatermark) (automation.TriggerInboxItem, error) {
 	cond := strings.TrimSpace(tr.SemanticCondition)
 	if cond == "" {
 		return automation.TriggerInboxItem{}, nil
@@ -756,7 +782,7 @@ func (s *Service) runSemanticTrigger(ctx context.Context, rt *Runtime, store *au
 		return automation.TriggerInboxItem{}, err
 	}
 	if wm.LastCondition == cond && (batch.Number < wm.LastChapterBatch ||
-		(wm.LastError == "" && batch.Number == wm.LastChapterBatch && slices.Equal(batch.Paths, wm.LastBatchPaths))) {
+		((wm.LastError == "" || !wm.LastFiredAt.IsZero()) && batch.Number == wm.LastChapterBatch && slices.Equal(batch.Paths, wm.LastBatchPaths))) {
 		return automation.TriggerInboxItem{}, nil
 	}
 	trCtx := automation.BoundedTriggerContext(automation.TriggerContext{
@@ -788,14 +814,20 @@ func (s *Service) runSemanticTrigger(ctx context.Context, rt *Runtime, store *au
 	if eval, err = automation.ValidateSemanticEvaluationEvidence(eval, trCtx); err != nil {
 		return automation.TriggerInboxItem{}, fmt.Errorf("semantic evaluator invalid evidence: %w", err)
 	}
-	wm.LastCheckedAt, wm.LastChapterBatch, wm.LastBatchPaths, wm.LastCondition, wm.LastError = now, batch.Number, batch.Paths, cond, ""
+	next := *wm
+	next.LastCheckedAt, next.LastChapterBatch, next.LastBatchPaths, next.LastCondition, next.LastError = now, batch.Number, batch.Paths, cond, ""
 	if !eval.Matched || eval.Confidence < semanticTriggerConfidenceThreshold {
-		return automation.TriggerInboxItem{}, store.UpdateWatermark(automationTaskStoreID(task), tr.ID, wm)
+		if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, next); err != nil {
+			return automation.TriggerInboxItem{}, err
+		}
+		*wm = next
+		return automation.TriggerInboxItem{}, nil
 	}
-	wm.LastFiredAt = now
-	if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, wm); err != nil {
+	next.LastFiredAt = now
+	if err := store.UpdateWatermark(automationTaskStoreID(task), tr.ID, next); err != nil {
 		return automation.TriggerInboxItem{}, err
 	}
+	*wm = next
 	return s.fireMatchedTrigger(ctx, rt, store, task, tr, automation.TriggerSemantic,
 		cmp.Or(eval.Title, "Semantic trigger matched"),
 		cmp.Or(eval.Reason, fmt.Sprintf("Semantic condition matched: %s", cond)),

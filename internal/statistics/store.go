@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"denova/internal/concurrency"
 )
 
 // Usage follows the SDK convention: cached input and cache-write input are
@@ -53,26 +55,28 @@ type Writing struct {
 	Delta *int64    `json:"delta,omitempty"`
 }
 
-// The application holds the data-directory process lock. This mutex keeps
-// readers from seeing an in-process partial append, across all Projects.
-var storeMu sync.Mutex
+// Per-project reader/writer locks prevent readers from observing partial appends
+// without serializing unrelated projects or concurrent reads behind fsync.
+var projectLocks = concurrency.NewKeyedLock(filepath.Clean)
 
-// One process owns one locked data directory. Serialize the user-wide capture
-// policy with appends so disabling waits for any in-flight write to finish.
-var captureEnabled = true
-var captureSince time.Time
+// captureMu protects user-wide capture policy state.
+var (
+	captureMu      sync.RWMutex
+	captureEnabled = true
+	captureSince   time.Time
+)
 
 func Enabled() bool {
-	storeMu.Lock()
-	defer storeMu.Unlock()
+	captureMu.RLock()
+	defer captureMu.RUnlock()
 	return captureEnabled
 }
 
 // SetEnabled reports a transition. Calls started before re-enabling are not
 // recorded later: they may include work performed while capture was disabled.
 func SetEnabled(enabled bool) bool {
-	storeMu.Lock()
-	defer storeMu.Unlock()
+	captureMu.Lock()
+	defer captureMu.Unlock()
 	if captureEnabled == enabled {
 		return false
 	}
@@ -102,9 +106,12 @@ func appendRecord(root, category string, at time.Time, record any) error {
 	if err != nil {
 		return err
 	}
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	if !captureEnabled || at.Before(captureSince) {
+	unlock := projectLocks.Lock(root)
+	defer unlock()
+	captureMu.RLock()
+	enabled, since := captureEnabled, captureSince
+	captureMu.RUnlock()
+	if !enabled || at.Before(since) {
 		return nil
 	}
 	dir := filepath.Join(root, "statistics", category)
@@ -167,8 +174,8 @@ func ReadWriting(root string, from, until time.Time, visit func(Writing)) error 
 }
 
 func readRecords(root, category string, from, until time.Time, visit func([]byte) error) error {
-	storeMu.Lock()
-	defer storeMu.Unlock()
+	unlock := projectLocks.RLock(root)
+	defer unlock()
 	month := time.Date(from.UTC().Year(), from.UTC().Month(), 1, 0, 0, 0, 0, time.UTC)
 	var result error
 	for month.Before(until) {

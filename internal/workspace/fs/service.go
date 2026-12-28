@@ -243,7 +243,7 @@ func (s *Service) withLock(ctx context.Context, write bool, action func() error)
 
 func (s *Service) withRootLock(ctx context.Context, inputPath string, write bool, action func(*os.Root, string) error) error {
 	return s.withLock(ctx, write, func() error {
-		rel, err := s.VisibleRelPath(inputPath)
+		rel, err := s.visibleRelPath(inputPath, write)
 		if err != nil {
 			return err
 		}
@@ -258,6 +258,10 @@ func (s *Service) withRootLock(ctx context.Context, inputPath string, write bool
 
 // VisibleRelPath validates and normalizes a workspace-relative path.
 func (s *Service) VisibleRelPath(input string) (string, error) {
+	return s.visibleRelPath(input, true)
+}
+
+func (s *Service) visibleRelPath(input string, checkCollision bool) (string, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
 		return "", newError(ErrorCodeInvalidEdit, "workspace path is empty", nil)
@@ -289,8 +293,10 @@ func (s *Service) VisibleRelPath(input string) (string, error) {
 	if err := portablepath.Validate(portableRel); err != nil {
 		return "", newError(ErrorCodeConflict, "workspace path is not portable", map[string]any{"path": input, "cause": err.Error()})
 	}
-	if err := portablepath.CheckNoCollision(s.workspace, portableRel); err != nil {
-		return "", newError(ErrorCodeConflict, "workspace path has a cross-platform filename collision", map[string]any{"path": input, "cause": err.Error()})
+	if checkCollision {
+		if err := portablepath.CheckNoCollision(s.workspace, portableRel); err != nil {
+			return "", newError(ErrorCodeConflict, "workspace path has a cross-platform filename collision", map[string]any{"path": input, "cause": err.Error()})
+		}
 	}
 	return portableRel, nil
 }

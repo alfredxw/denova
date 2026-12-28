@@ -511,19 +511,48 @@ func buildUpdatedItem(existing []Item, prev Item, input ItemInput, partial bool)
 }
 
 func (s *Store) loadOrCreate() (Collection, error) {
+	c, _, _, err := s.loadCollectionWithRevision()
+	return c, err
+}
+
+// HasItems checks whether any Lore items exist without deep-cloning the full collection.
+func (s *Store) HasItems() (bool, error) {
+	p, _ := s.readableItemsPath()
+	snap, err := revisionfile.Read(context.Background(), p)
+	if err != nil || !snap.Exists {
+		return false, err
+	}
+	decodedCollections.Lock()
+	for e := decodedCollections.entries.Front(); e != nil; e = e.Next() {
+		if cached := e.Value.(decodedCollection); cached.revision == snap.Revision {
+			decodedCollections.entries.MoveToFront(e)
+			has := len(cached.value.Items) > 0
+			decodedCollections.Unlock()
+			return has, nil
+		}
+	}
+	decodedCollections.Unlock()
+	c, err := decodeCollectionSnapshot(snap)
+	if err != nil {
+		return false, err
+	}
+	return len(c.Items) > 0, nil
+}
+
+func (s *Store) loadCollectionWithRevision() (Collection, string, bool, error) {
 	p, _ := s.readableItemsPath()
 	snap, err := revisionfile.Read(context.Background(), p)
 	if err != nil {
-		return Collection{}, err
+		return Collection{}, "", false, err
 	}
-	if snap.Exists {
-		c, err := decodeCollectionSnapshot(snap)
-		if err != nil {
-			return Collection{}, fmt.Errorf("解析 Lore items 失败 path=%s: %w", p, err)
-		}
-		return c, nil
+	if !snap.Exists {
+		return Collection{Version: loreItemsVersion, Categories: DefaultCategories(), Items: []Item{}}, snap.Revision, false, nil
 	}
-	return Collection{Version: loreItemsVersion, Categories: DefaultCategories(), Items: []Item{}}, nil
+	c, err := decodeCollectionSnapshot(snap)
+	if err != nil {
+		return Collection{}, "", false, fmt.Errorf("解析 Lore items 失败 path=%s: %w", p, err)
+	}
+	return c, snap.Revision, true, nil
 }
 
 func (s *Store) save(c Collection) error {
@@ -720,26 +749,42 @@ type decodedCollection struct {
 
 func decodeCollectionSnapshot(snap revisionfile.Snapshot) (Collection, error) {
 	decodedCollections.Lock()
-	defer decodedCollections.Unlock()
 	for e := decodedCollections.entries.Front(); e != nil; e = e.Next() {
 		if cached := e.Value.(decodedCollection); cached.revision == snap.Revision {
 			decodedCollections.entries.MoveToFront(e)
-			return cloneCollection(cached.value), nil
+			val := cached.value
+			decodedCollections.Unlock()
+			return cloneCollection(val), nil
 		}
 	}
+	decodedCollections.Unlock()
+
 	c, err := DecodeCollection(snap.Content)
 	if err != nil {
 		return Collection{}, err
 	}
 	const maxBytes = 32 << 20
 	if len(snap.Content) <= maxBytes {
+		cloned := cloneCollection(c)
+		decodedCollections.Lock()
+		for e := decodedCollections.entries.Front(); e != nil; e = e.Next() {
+			if e.Value.(decodedCollection).revision == snap.Revision {
+				decodedCollections.entries.MoveToFront(e)
+				decodedCollections.Unlock()
+				return c, nil
+			}
+		}
 		for decodedCollections.entries.Len() >= 8 || decodedCollections.bytes+len(snap.Content) > maxBytes {
 			last := decodedCollections.entries.Back()
+			if last == nil {
+				break
+			}
 			decodedCollections.bytes -= last.Value.(decodedCollection).bytes
 			decodedCollections.entries.Remove(last)
 		}
-		decodedCollections.entries.PushFront(decodedCollection{snap.Revision, cloneCollection(c), len(snap.Content)})
+		decodedCollections.entries.PushFront(decodedCollection{snap.Revision, cloned, len(snap.Content)})
 		decodedCollections.bytes += len(snap.Content)
+		decodedCollections.Unlock()
 	}
 	return c, nil
 }

@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -215,8 +217,26 @@ func writeSnapshotTree(repo *git.Repository, files []versionFileData) (plumbing.
 	return encode(root)
 }
 
+var (
+	commitFilesCacheMu    sync.Mutex
+	commitFilesCache      = map[string]map[string]versionFileData{}
+	commitFilesCacheOrder []string
+)
+
+const maxCachedCommitTrees = 16
+
 func commitFilesFromRepo(repo *git.Repository, id string) (map[string]versionFileData, error) {
-	commit, err := repo.CommitObject(plumbing.NewHash(strings.TrimSpace(id)))
+	trimmedID := strings.TrimSpace(id)
+	if trimmedID != "" {
+		commitFilesCacheMu.Lock()
+		if cached, ok := commitFilesCache[trimmedID]; ok {
+			out := maps.Clone(cached)
+			commitFilesCacheMu.Unlock()
+			return out, nil
+		}
+		commitFilesCacheMu.Unlock()
+	}
+	commit, err := repo.CommitObject(plumbing.NewHash(trimmedID))
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +251,20 @@ func commitFilesFromRepo(repo *git.Repository, id string) (map[string]versionFil
 		}
 		return nil
 	})
+	if err == nil && trimmedID != "" {
+		stored := maps.Clone(files)
+		commitFilesCacheMu.Lock()
+		if _, exists := commitFilesCache[trimmedID]; !exists {
+			if len(commitFilesCacheOrder) >= maxCachedCommitTrees {
+				evict := commitFilesCacheOrder[0]
+				commitFilesCacheOrder = commitFilesCacheOrder[1:]
+				delete(commitFilesCache, evict)
+			}
+			commitFilesCacheOrder = append(commitFilesCacheOrder, trimmedID)
+		}
+		commitFilesCache[trimmedID] = stored
+		commitFilesCacheMu.Unlock()
+	}
 	return files, err
 }
 

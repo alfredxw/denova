@@ -156,6 +156,69 @@ func CheckNoCollision(root, relative string) error {
 	return err
 }
 
+// PathChecker validates multiple relative paths under the same root while
+// caching visited directory listings for the lifetime of a single operation.
+type PathChecker struct {
+	cleanRoot   string
+	rootChecked bool
+	rootMissing bool
+	dirCache    map[string][]fs.DirEntry
+}
+
+// NewPathChecker creates a reusable validator bound to root.
+func NewPathChecker(root string) *PathChecker {
+	return &PathChecker{cleanRoot: filepath.Clean(root), dirCache: make(map[string][]fs.DirEntry, 16)}
+}
+
+// SeedDir populates the checker's directory listing cache when the caller has
+// already read the directory, avoiding a redundant ReadDir during child checks.
+func (c *PathChecker) SeedDir(relative string, entries []fs.DirEntry) {
+	if c == nil || c.dirCache == nil {
+		return
+	}
+	dir := c.cleanRoot
+	if relative != "" {
+		dir = filepath.Join(c.cleanRoot, filepath.FromSlash(relative))
+	}
+	if _, exists := c.dirCache[dir]; !exists {
+		c.dirCache[dir] = entries
+	}
+}
+
+// CheckPath validates relative under the checker's root using cached directory listings.
+func (c *PathChecker) CheckPath(relative string) error {
+	if c == nil {
+		return nil
+	}
+	if err := Validate(relative); err != nil {
+		return err
+	}
+	if !c.rootChecked {
+		c.rootChecked = true
+		if err := CheckDirectory(c.cleanRoot); err != nil {
+			if os.IsNotExist(err) {
+				c.rootMissing = true
+				return nil
+			}
+			return err
+		}
+	}
+	if c.rootMissing {
+		return nil
+	}
+	leaf, err := checkRelative(c.cleanRoot, relative, c.dirCache)
+	if err != nil {
+		return err
+	}
+	if leaf == nil {
+		return nil
+	}
+	if modeType := leaf.Type(); modeType&os.ModeSymlink != 0 || (!modeType.IsDir() && !modeType.IsRegular()) {
+		return fmt.Errorf("portable path contains a symbolic link or special file: %s", relative)
+	}
+	return nil
+}
+
 func CheckPath(root, relative string) error { return CheckPaths(root, relative) }
 
 // CheckPaths validates one or more sibling or nested relative paths under root,

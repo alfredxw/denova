@@ -568,10 +568,20 @@ func (w *workspaceWatcher) relativeVisiblePath(p string) (string, bool) {
 }
 
 func (w *workspaceWatcher) removeSubtree(p string) {
+	isDir, existed := w.known[p]
+	if existed {
+		if isDir {
+			w.removeDirectoryWatch(p)
+		}
+		delete(w.known, p)
+		if !isDir {
+			return
+		}
+	}
 	prefix := p + "/"
-	for k, isDir := range w.known {
-		if k == p || strings.HasPrefix(k, prefix) {
-			if isDir {
+	for k, childIsDir := range w.known {
+		if strings.HasPrefix(k, prefix) {
+			if childIsDir {
 				w.removeDirectoryWatch(k)
 			}
 			delete(w.known, k)

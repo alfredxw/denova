@@ -50,7 +50,15 @@ func (h *Handlers) registerSettingsRoutes(api, projects *route.RouterGroup) {
 		}
 	})
 
-	api.GET("/models/catalog", callJSON(500, func(_ context.Context, _ *app.RequestContext) (any, error) { return h.app.Models().Catalog() }))
+	api.GET("/models/catalog", func(_ context.Context, c *app.RequestContext) {
+		catalog, err := h.app.Models().Catalog()
+		if err != nil {
+			writeError(c, 500, err.Error())
+			return
+		}
+		c.Response.Header.Set("Cache-Control", "public, max-age=3600")
+		c.JSON(200, catalog)
+	})
 	api.POST("/models/discover", probeHandler(modelsapp.IsProviderRequestError, func(ctx context.Context, r modelProfileProbeReq) (any, error) {
 		return h.app.Models().List(ctx, r.Endpoint, r.Profile)
 	}))
@@ -316,20 +324,20 @@ func (h *Handlers) handleAttachmentImage(ctx context.Context, c *app.RequestCont
 		writeErrorKey(c, 400, "api.attachments.scopeRequired")
 		return
 	}
-	image, err := agentattachment.ReadImage(project.StoreRoot, scope, attachmentID)
+	res, err := agentattachment.ReadImageConditional(project.StoreRoot, scope, attachmentID, string(c.Request.Header.Peek("If-None-Match")))
 	if err != nil {
 		status := choose(errors.Is(err, agentattachment.ErrImageNotFound) || errors.Is(err, agentattachment.ErrImagePreviewDisabled), 404, 500)
 		slog.WarnContext(ctx, "[handlers] attachment image preview failed", "project_id", project.ProjectID, "scope", scope.Kind, "scope_id", scope.ID, "attachment_id", attachmentID, "error", err)
 		writeErrorKey(c, status, "api.attachments.previewUnavailable")
 		return
 	}
-	etag := `"` + image.SHA256 + `"`
+	etag := `"` + res.SHA256 + `"`
 	c.Response.Header.Set("Cache-Control", "private, max-age=31536000, immutable")
 	c.Response.Header.Set("ETag", etag)
 	c.Response.Header.Set("X-Content-Type-Options", "nosniff")
-	if strings.TrimSpace(string(c.Request.Header.Peek("If-None-Match"))) == etag {
+	if res.NotModified {
 		c.SetStatusCode(304)
 		return
 	}
-	c.Data(200, image.MediaType, image.Data)
+	c.Data(200, res.MediaType, res.Data)
 }

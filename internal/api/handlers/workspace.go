@@ -254,6 +254,15 @@ func (h *Handlers) handleProjectFileRead(ctx context.Context, c *app.RequestCont
 		} else if optional {
 			c.JSON(200, map[string]any{"project_id": doc.ProjectID, "path": doc.Path, "found": true, "document": doc})
 		} else {
+			if doc.Revision != "" {
+				etag := `"` + doc.Revision + `"`
+				c.Response.Header.Set("Cache-Control", "no-cache")
+				c.Response.Header.Set("ETag", etag)
+				if strings.TrimSpace(string(c.Request.Header.Peek("If-None-Match"))) == etag {
+					c.SetStatusCode(304)
+					return
+				}
+			}
 			c.JSON(200, doc)
 		}
 	}
@@ -271,7 +280,11 @@ func (h *Handlers) handleProjectFileAsset(ctx context.Context, c *app.RequestCon
 			writeProjectFilesError(c, err, "api.projectFiles.readFailed")
 			return
 		}
-		c.Response.Header.Set("Cache-Control", "no-cache")
+		if res.Immutable {
+			c.Response.Header.Set("Cache-Control", "private, max-age=31536000, immutable")
+		} else {
+			c.Response.Header.Set("Cache-Control", "no-cache")
+		}
 		c.Response.Header.Set("X-Content-Type-Options", "nosniff")
 		c.Response.Header.Set("Accept-Ranges", "bytes")
 		if res.ETag != "" {

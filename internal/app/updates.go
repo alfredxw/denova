@@ -91,9 +91,17 @@ func (a *App) startSoftwareUpdates(ctx context.Context) {
 
 func (a *App) startResourceUpdates(ctx context.Context) {
 	a.startRootWorker(ctx, "resource_update_worker", func(workerCtx context.Context) {
+		// Delay the first background check briefly so startup I/O does not compete with first paint.
+		initial := time.NewTimer(5 * time.Second)
+		defer initial.Stop()
+		select {
+		case <-workerCtx.Done():
+			return
+		case <-initial.C:
+		}
+		a.ResourceExchange().UpdateDue(workerCtx, time.Now().UTC(), a.ApplyResourcePlan)
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		a.ResourceExchange().UpdateDue(workerCtx, time.Now().UTC(), a.ApplyResourcePlan)
 		for {
 			select {
 			case <-workerCtx.Done():

@@ -79,21 +79,17 @@ type resolvedIndexGroup struct {
 }
 
 func (s *Store) IndexGuide() (IndexGuideSnapshot, error) {
-	p, _ := s.readableItemsPath()
-	snap, err := revisionfile.Read(context.Background(), p)
+	c, rev, exists, err := s.loadCollectionWithRevision()
 	if err != nil {
 		return IndexGuideSnapshot{}, err
 	}
-	var c Collection
-	if snap.Exists {
-		if c, err = DecodeCollection(snap.Content); err != nil {
-			return IndexGuideSnapshot{}, err
-		}
+	if !exists {
+		return IndexGuideSnapshot{Guide: IndexGuide{Groups: []IndexGroup{}}, Revision: rev}, nil
 	}
 	if c.IndexGuide.Groups == nil {
 		c.IndexGuide.Groups = []IndexGroup{}
 	}
-	return IndexGuideSnapshot{Guide: c.IndexGuide, Revision: snap.Revision}, nil
+	return IndexGuideSnapshot{Guide: c.IndexGuide, Revision: rev}, nil
 }
 
 func (s *Store) UpdateIndexGuide(input IndexGuideUpdate) (IndexGuideSnapshot, error) {
@@ -340,9 +336,10 @@ func (s *Store) PreviewIndexGuide(guide IndexGuide) (IndexPreview, error) {
 
 func resolveIndexGroups(c Collection) []resolvedIndexGroup {
 	guide := c.IndexGuide
+	byID := assetIndex(c.Assets)
 	items := make([]Item, len(c.Items))
 	for i, it := range c.Items {
-		items[i] = resolveItem(it, c.Assets)
+		items[i] = resolveItemWithIndex(it, byID)
 	}
 	var groups []resolvedIndexGroup
 	assigned := map[string]bool{}

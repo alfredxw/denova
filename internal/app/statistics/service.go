@@ -405,7 +405,7 @@ func (r *Report) readGame(ctx context.Context, record project.Record, layout pro
 			continue
 		}
 		act, err := store.ReadActivity(ctx, story.ID, from, until)
-		if err = errors.Join(err, store.Close()); err != nil {
+		if err != nil {
 			r.Issues++
 			slog.WarnContext(ctx, "Read Game statistics failed", "project_id", record.ID, "story_id", story.ID, "error", err)
 			continue

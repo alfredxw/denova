@@ -91,12 +91,13 @@ func resolveTreeTarget(ctx context.Context, root *os.Root, target TreeResolveTar
 	}
 	result.Path = path
 	cursor := strings.TrimSpace(target.Cursor)
+	checker := portablepath.NewPathChecker(root.Name())
 	if recursive {
-		return resolveTreeTargetRecursive(ctx, root, result, path, cursor, includeIgnored, budget)
+		return resolveTreeTargetRecursive(ctx, root, checker, result, path, cursor, includeIgnored, budget)
 	}
 	currentPath, used := path, 0
 	for resolved := 0; budget > 0 && resolved < maximumResolvedDirChain; resolved++ {
-		page, err := readDirectoryPage(ctx, root, currentPath, includeIgnored, cursor, budget)
+		page, err := readDirectoryPage(ctx, root, checker, currentPath, includeIgnored, cursor, budget)
 		if err != nil {
 			result.Code, result.Error = treeResolveErrorCode(err), err.Error()
 			return result, used
@@ -114,7 +115,7 @@ func resolveTreeTarget(ctx context.Context, root *os.Root, target TreeResolveTar
 	return result, used
 }
 
-func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, result TreeResolveResult, path, cursor string, includeIgnored bool, budget int) (TreeResolveResult, int) {
+func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, checker *portablepath.PathChecker, result TreeResolveResult, path, cursor string, includeIgnored bool, budget int) (TreeResolveResult, int) {
 	type pending struct {
 		path, cursor string
 		root         bool
@@ -123,7 +124,7 @@ func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, result TreeR
 	for len(queue) > 0 && budget > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		page, err := readDirectoryPage(ctx, root, cur.path, includeIgnored, cur.cursor, budget)
+		page, err := readDirectoryPage(ctx, root, checker, cur.path, includeIgnored, cur.cursor, budget)
 		if err != nil {
 			if cur.root {
 				result.Code, result.Error = treeResolveErrorCode(err), err.Error()
@@ -146,10 +147,10 @@ func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, result TreeR
 	return result, used
 }
 
-func readDirectoryPage(ctx context.Context, root *os.Root, path string, includeIgnored bool, encodedCursor string, budget int) (DirectoryPage, error) {
+func readDirectoryPage(ctx context.Context, root *os.Root, checker *portablepath.PathChecker, path string, includeIgnored bool, encodedCursor string, budget int) (DirectoryPage, error) {
 	dirName := "."
 	if path != "" {
-		if err := portablepath.CheckPath(root.Name(), path); err != nil {
+		if err := checker.CheckPath(path); err != nil {
 			return DirectoryPage{}, classifyTreeReadError(path, err)
 		}
 		dirName = filepath.FromSlash(path)
@@ -168,6 +169,7 @@ func readDirectoryPage(ctx context.Context, root *os.Root, path string, includeI
 	if err != nil {
 		return DirectoryPage{}, classifyTreeReadError(path, err)
 	}
+	checker.SeedDir(path, dirEntries)
 	entries := make([]Entry, 0, len(dirEntries))
 	for i, de := range dirEntries {
 		if i%256 == 0 {

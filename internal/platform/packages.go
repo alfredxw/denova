@@ -115,19 +115,23 @@ func (m *Manager) packageIDs(kind Kind) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids := []string{}
+	ids := make([]string, 0, len(entries))
+	seenFold := make(map[string]string, len(entries))
 	for _, entry := range entries {
+		name := entry.Name()
+		fold := portablepath.FoldKey(name)
+		if prev, exists := seenFold[fold]; exists && prev != name {
+			return nil, fmt.Errorf("portable filename collision between %q and %q", prev, name)
+		}
+		seenFold[fold] = name
 		if !entry.IsDir() {
 			continue
 		}
-		if err := validateID(entry.Name()); err != nil {
-			slog.Warn("platform_package_directory_invalid", "kind", kind, "directory", entry.Name(), "error", err)
+		if err := validateID(name); err != nil {
+			slog.Warn("platform_package_directory_invalid", "kind", kind, "directory", name, "error", err)
 			continue
 		}
-		if err := portablepath.CheckNoCollision(root, entry.Name()); err != nil {
-			return nil, err
-		}
-		ids = append(ids, entry.Name())
+		ids = append(ids, name)
 	}
 	return ids, nil
 }
