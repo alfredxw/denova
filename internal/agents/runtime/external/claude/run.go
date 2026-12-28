@@ -528,7 +528,7 @@ type runFrame struct {
 }
 
 func scanRunFrames(ctx context.Context, reader io.Reader) <-chan runFrame {
-	frames := make(chan runFrame)
+	frames := make(chan runFrame, 64)
 	send := func(frame runFrame) bool {
 		select {
 		case frames <- frame:

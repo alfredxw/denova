@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 
 	agentasync "github.com/alfredxw/denova/agent/internal/async"
 	agentretry "github.com/alfredxw/denova/agent/internal/retry"
@@ -257,6 +258,10 @@ type ModelRequestSnapshot struct {
 	options              []ModelOption
 	streaming            bool
 	stablePrefixMessages int
+
+	estimateOnce sync.Once
+	estimateSize InputSize
+	estimateErr  error
 }
 
 type SnapshotMetadata struct {
@@ -293,7 +298,10 @@ func (s *ModelRequestSnapshot) EstimateInput() (InputSize, error) {
 	if s == nil {
 		return InputSize{}, errors.New("model request snapshot is unavailable")
 	}
-	return s.inputEstimator.Estimate(s.messages, s.ResolvedOptions().Tools)
+	s.estimateOnce.Do(func() {
+		s.estimateSize, s.estimateErr = s.inputEstimator.Estimate(s.messages, s.ResolvedOptions().Tools)
+	})
+	return s.estimateSize, s.estimateErr
 }
 
 func (s *ModelRequestSnapshot) ModelIdentity() agentschema.CapabilityIdentity {

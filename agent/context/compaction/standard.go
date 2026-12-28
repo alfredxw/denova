@@ -236,10 +236,7 @@ func (m *standardManager) Plan(ctx context.Context, req CompactionPlanRequest) (
 	if err != nil {
 		return CompactionPlan{}, err
 	}
-	metrics, err := compactionPlanMetrics(req, size.Tokens)
-	if err != nil {
-		return CompactionPlan{}, err
-	}
+	metrics := compactionBaseMetrics(req, size.Tokens)
 	policy := CompactionValidationPolicy{
 		ContextWindowTokens: m.config.ContextWindowTokens, ReservedTokens: reserved,
 		Threshold: m.config.TriggerRatio, RecoveryBand: m.config.RecoveryBand,
@@ -257,6 +254,9 @@ func (m *standardManager) Plan(ctx context.Context, req CompactionPlanRequest) (
 	}
 	if !req.Force && !triggered {
 		return CompactionPlan{Action: CompactionNone, SkippedReason: "below_trigger", Validation: policy, Metrics: metrics}, nil
+	}
+	if err := populateCompactionDetailMetrics(req, &metrics); err != nil {
+		return CompactionPlan{}, err
 	}
 	count := max(0, len(req.Groups)-max(0, m.config.KeepRecentGroups-1))
 	if count > 0 && m.config.ContextWindowTokens > 0 {
@@ -313,7 +313,7 @@ func (m *standardManager) tokenGroupCount(ctx context.Context, req CompactionPla
 	return best, nil
 }
 
-func compactionPlanMetrics(req CompactionPlanRequest, estimated int) (CompactionMetrics, error) {
+func compactionBaseMetrics(req CompactionPlanRequest, estimated int) CompactionMetrics {
 	msgs := req.ModelSnapshot.Messages()
 	obs, obsEst, cached := agentmodel.LatestPromptUsage(req.ModelSnapshot)
 	metrics := CompactionMetrics{
@@ -321,16 +321,21 @@ func compactionPlanMetrics(req CompactionPlanRequest, estimated int) (Compaction
 		MessageCountBefore: len(msgs), CacheReadTokens: cached,
 	}
 	metrics.ProjectedTokensBefore = metrics.CalibratedTokens(estimated)
+	return metrics
+}
+
+func populateCompactionDetailMetrics(req CompactionPlanRequest, metrics *CompactionMetrics) error {
+	msgs := req.ModelSnapshot.Messages()
 	if req.ModelSnapshot != nil {
 		boundary := min(req.ModelSnapshot.StablePrefixMessages(), len(msgs))
 		prefix, err := req.ModelSnapshot.WithMessages(msgs[:boundary]).EstimateInput()
 		if err != nil {
-			return metrics, err
+			return err
 		}
 		metrics.StablePrefixTokens, metrics.CacheExpectedPrefixTokens = prefix.Tokens, prefix.Tokens
 	}
 	metrics.CandidateFingerprint, metrics.CandidateGeneration = agenthistory.CompactionCandidateIdentity(msgs)
-	return metrics, nil
+	return nil
 }
 
 func (m *standardManager) Compact(ctx context.Context, req CompactionCompactRequest) (CompactionCheckpoint, error) {

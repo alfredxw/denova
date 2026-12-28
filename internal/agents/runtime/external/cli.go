@@ -36,7 +36,48 @@ func NewCLICommand(ctx context.Context, executable string, baseArgs, env []strin
 	return cmd
 }
 
+type cachedCLIVersionKey struct {
+	path, args, minVersion string
+	size, modTimeNano      int64
+}
+
+var (
+	cliVersionCacheMu sync.RWMutex
+	cliVersionCache   = map[cachedCLIVersionKey]*semver.Version{}
+)
+
+func cliVersionCacheKey(cmd *exec.Cmd, minVersion string) (cachedCLIVersionKey, bool) {
+	if cmd == nil || cmd.Path == "" {
+		return cachedCLIVersionKey{}, false
+	}
+	cleanPath := filepath.Clean(cmd.Path)
+	if tempDir := filepath.Clean(os.TempDir()); tempDir != "" && (cleanPath == tempDir || strings.HasPrefix(cleanPath, tempDir+string(filepath.Separator))) {
+		return cachedCLIVersionKey{}, false
+	}
+	info, err := os.Stat(cleanPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return cachedCLIVersionKey{}, false
+	}
+	return cachedCLIVersionKey{
+		path:        cleanPath,
+		args:        strings.Join(cmd.Args, "\x00"),
+		minVersion:  minVersion,
+		size:        info.Size(),
+		modTimeNano: info.ModTime().UnixNano(),
+	}, true
+}
+
 func CheckVersion(_ context.Context, cmd *exec.Cmd, label string, extract func(string) (string, bool), minVersion string, unsupportedErr error) (*semver.Version, error) {
+	cacheKey, cacheable := cliVersionCacheKey(cmd, minVersion)
+	if cacheable {
+		cliVersionCacheMu.RLock()
+		cached := cliVersionCache[cacheKey]
+		cliVersionCacheMu.RUnlock()
+		if cached != nil {
+			cp := *cached
+			return &cp, nil
+		}
+	}
 	body, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("read %s version: %w", label, err)
@@ -51,6 +92,15 @@ func CheckVersion(_ context.Context, cmd *exec.Cmd, label string, extract func(s
 	}
 	if v.LessThan(semver.MustParse(minVersion)) {
 		return nil, fmt.Errorf("%w: minimum %s, installed %s", unsupportedErr, minVersion, v)
+	}
+	if cacheable {
+		cp := *v
+		cliVersionCacheMu.Lock()
+		if len(cliVersionCache) >= 32 {
+			clear(cliVersionCache)
+		}
+		cliVersionCache[cacheKey] = &cp
+		cliVersionCacheMu.Unlock()
 	}
 	return v, nil
 }

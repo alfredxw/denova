@@ -26,6 +26,8 @@ type pipeState[T any] struct {
 	mu           sync.Mutex
 	changed      *sync.Cond
 	items        []streamItem[T]
+	head         int
+	count        int
 	capacity     int
 	writerClosed bool
 	readerClosed bool
@@ -34,13 +36,23 @@ type pipeState[T any] struct {
 func (s *pipeState[T]) send(value T, err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.capacity >= 0 && len(s.items) >= s.capacity && !s.readerClosed && !s.writerClosed {
+	for s.capacity > 0 && s.count >= s.capacity && !s.readerClosed && !s.writerClosed {
 		s.changed.Wait()
 	}
 	if s.readerClosed || s.writerClosed {
 		return true
 	}
-	s.items = append(s.items, streamItem[T]{value: value, err: err})
+	if s.capacity > 0 {
+		if len(s.items) == 0 {
+			s.items = make([]streamItem[T], s.capacity)
+		}
+		tail := (s.head + s.count) % len(s.items)
+		s.items[tail] = streamItem[T]{value: value, err: err}
+		s.count++
+	} else {
+		s.items = append(s.items, streamItem[T]{value: value, err: err})
+		s.count++
+	}
 	s.changed.Broadcast()
 	return false
 }
@@ -48,19 +60,37 @@ func (s *pipeState[T]) send(value T, err error) bool {
 func (s *pipeState[T]) recv() (T, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for len(s.items) == 0 && !s.writerClosed && !s.readerClosed {
+	for s.count == 0 && !s.writerClosed && !s.readerClosed {
 		s.changed.Wait()
 	}
 	var zero T
 	if s.readerClosed {
 		return zero, ErrRecvAfterClosed
 	}
-	if len(s.items) == 0 {
+	if s.count == 0 {
 		return zero, io.EOF
 	}
-	item := s.items[0]
-	s.items[0] = streamItem[T]{}
-	s.items = s.items[1:]
+	var item streamItem[T]
+	if s.capacity > 0 {
+		item = s.items[s.head]
+		s.items[s.head] = streamItem[T]{}
+		s.head = (s.head + 1) % len(s.items)
+		s.count--
+	} else {
+		item = s.items[s.head]
+		s.items[s.head] = streamItem[T]{}
+		s.head++
+		s.count--
+		if s.count == 0 {
+			s.items = s.items[:0]
+			s.head = 0
+		} else if s.head > len(s.items)/2 && s.head >= 64 {
+			copy(s.items, s.items[s.head:])
+			clear(s.items[s.count:])
+			s.items = s.items[:s.count]
+			s.head = 0
+		}
+	}
 	s.changed.Broadcast()
 	return item.value, item.err
 }
@@ -68,7 +98,7 @@ func (s *pipeState[T]) recv() (T, error) {
 func (s *pipeState[T]) close(reader bool) {
 	s.mu.Lock()
 	if reader {
-		s.readerClosed, s.items = true, nil
+		s.readerClosed, s.items, s.head, s.count = true, nil, 0, 0
 	} else {
 		s.writerClosed = true
 	}

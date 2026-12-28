@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -350,6 +351,38 @@ func (idx *RecoveryIndex) Current() *RecoveryIndex {
 		if _, active := res.Runs[inter.RunID]; active && inter.Response == 0 {
 			res.Interactions[id] = inter
 		}
+	}
+	return res
+}
+
+// Clone returns an independent deep copy of the recovery index so cached
+// projections can be shared across readers without JSON round-trips.
+func (idx *RecoveryIndex) Clone() *RecoveryIndex {
+	if idx == nil {
+		return nil
+	}
+	res := &RecoveryIndex{
+		Revision:     idx.Revision,
+		Cursor:       idx.Cursor,
+		Children:     idx.Children.clone(),
+		Recent:       slices.Clone(idx.Recent),
+		Inputs:       make(map[string]RecoveryInput, len(idx.Inputs)),
+		Runs:         make(map[string]RecoveryRun, len(idx.Runs)),
+		Interactions: make(map[string]RecoveryInteraction, len(idx.Interactions)),
+		Records:      make(map[string]RecoveryRecord, len(idx.Records)),
+	}
+	for k, v := range idx.Inputs {
+		res.Inputs[k] = v
+	}
+	for k, v := range idx.Runs {
+		res.Runs[k] = v
+	}
+	for k, v := range idx.Interactions {
+		res.Interactions[k] = v
+	}
+	for k, v := range idx.Records {
+		v.Record.Data = cloneBytes(v.Record.Data)
+		res.Records[k] = v
 	}
 	return res
 }

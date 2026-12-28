@@ -129,21 +129,26 @@ func LimitBytes(cfg *config.Config) int {
 
 func normalizeToolName(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
 
+// MaxPartialTargetScanBytes bounds regex target probing over incomplete streamed tool JSON.
+const MaxPartialTargetScanBytes = 8 * 1024
+
 func TargetFromArguments(arguments string) string {
 	if arguments = strings.TrimSpace(arguments); !strings.HasPrefix(arguments, "{") {
 		return ""
 	}
-	var payload map[string]any
-	if json.Unmarshal([]byte(arguments), &payload) == nil {
-		for _, key := range targetKeys {
-			if v, _ := payload[key].(string); strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+	if strings.HasSuffix(arguments, "}") {
+		var payload map[string]any
+		if json.Unmarshal([]byte(arguments), &payload) == nil {
+			for _, key := range targetKeys {
+				if v, _ := payload[key].(string); strings.TrimSpace(v) != "" {
+					return strings.TrimSpace(v)
+				}
 			}
+			return ""
 		}
-		return ""
 	}
-	if len(arguments) > 8*1024 {
-		arguments = arguments[:8*1024]
+	if len(arguments) > MaxPartialTargetScanBytes {
+		arguments = arguments[:MaxPartialTargetScanBytes]
 	}
 	for _, key := range targetKeys {
 		if m := partialFieldExpr[key].FindStringSubmatch(arguments); len(m) == 2 {

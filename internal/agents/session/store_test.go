@@ -616,4 +616,34 @@ func TestHistoryPagePaginationBoundsAndSearch(t *testing.T) {
 		_, err := reader.SearchHistoryContent(ctx, "search", "new beacon")
 		check(t, os.IsNotExist(err), "deleted session search err = %v", err)
 	})
+
+	t.Run("write_tx_panic_rollback_and_closed_store_never_reopens", func(t *testing.T) {
+		ctx, dir := context.Background(), t.TempDir()
+		store, sess := openTestSession(t, dir, "panic-safe")
+		db := must(store.ensureDB())(t)
+		func() {
+			defer func() { _ = recover() }()
+			_ = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+				_, err := conn.ExecContext(ctx, `INSERT INTO store_state(key, value) VALUES ('transient', 'boom')`)
+				mustOK(t, err)
+				panic("simulated callback panic")
+			})
+		}()
+		// Subsequent writes must succeed and the panicked write must have rolled back.
+		appendMsgs(t, sess, uMsg("after panic"))
+		_, found, err := queryScalar[string](ctx, db.reader, `SELECT value FROM store_state WHERE key = 'transient'`)
+		mustOK(t, err)
+		check(t, !found && len(sess.GetMessages()) == 1, "rolled back=%t msgs=%d", !found, len(sess.GetMessages()))
+
+		dbKey := db.key
+		mustOK(t, store.Close())
+		_, listErr := store.List("")
+		mustErr(t, listErr, ErrSessionClosed, "closed store List")
+		mustErr(t, sess.Append(uMsg("post-close")), ErrSessionClosed, "closed store session Append")
+
+		dbRegistryMu.Lock()
+		_, leaked := dbRegistry[dbKey]
+		dbRegistryMu.Unlock()
+		check(t, !leaked, "closed store silently reopened dbRegistry entry %s", dbKey)
+	})
 }

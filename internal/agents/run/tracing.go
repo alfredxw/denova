@@ -227,11 +227,9 @@ func BeginLLMCallTrace(ctx context.Context, agentKind, source, mode string, cfg 
 	var logTools []map[string]any
 	var modelCfg map[string]any
 	var cache map[string]string
-	if needsInputLog || needsContentCapture || hasSpan {
+	if needsInputLog || needsContentCapture {
 		logTools = modelInputLogTools(tools)
 		cache = modelInputLogCacheAttribution(messages, logTools)
-	}
-	if needsInputLog || needsContentCapture {
 		modelCfg = modelInputLogConfig(cfg)
 	}
 	attrs := map[string]any{
@@ -612,17 +610,6 @@ func (m *modelInputLoggingChatModel) Stream(ctx context.Context, input []*agents
 		return nil, io.EOF
 	})), nil
 }
-func cloneToolInfos(tools []*agentschema.ToolInfo) (out []*agentschema.ToolInfo) {
-	for _, item := range tools {
-		if item == nil {
-			continue
-		}
-		var cloned agentschema.ToolInfo
-		if data, err := json.Marshal(item); err == nil && json.Unmarshal(data, &cloned) == nil {
-			out = append(out, &cloned)
-		} else {
-			out = append(out, &agentschema.ToolInfo{Name: item.Name, Desc: item.Desc, ParamsOneOf: item.ParamsOneOf})
-		}
-	}
-	return out
+func cloneToolInfos(tools []*agentschema.ToolInfo) []*agentschema.ToolInfo {
+	return agentschema.CloneToolInfos(tools)
 }

@@ -736,10 +736,37 @@ func (s *Session) restoreRecent(ctx context.Context) error {
 	if len(runs) > 32 {
 		runs = runs[len(runs)-32:]
 	}
-	for _, run := range runs {
-		turn, err := readDecoded[persistedTurn](ctx, s, run.Settlement)
-		if err != nil {
+	if len(runs) == 0 {
+		return nil
+	}
+	var batch map[agentsession.Revision]agentsession.Record
+	if br, ok := s.log.(interface {
+		ReadRecords(context.Context, []agentsession.Revision) (map[agentsession.Revision]agentsession.Record, error)
+	}); ok {
+		revs := make([]agentsession.Revision, len(runs))
+		for i, run := range runs {
+			revs[i] = run.Settlement
+		}
+		var err error
+		if batch, err = br.ReadRecords(ctx, revs); err != nil {
 			return err
+		}
+	}
+	for _, run := range runs {
+		var turn persistedTurn
+		if batch != nil {
+			rec, ok := batch[run.Settlement]
+			if !ok {
+				return fmt.Errorf("Agent record revision %d is missing", run.Settlement)
+			}
+			if err := json.Unmarshal(rec.Data, &turn); err != nil {
+				return fmt.Errorf("decode Agent Session record %q: %w", rec.Kind, err)
+			}
+		} else {
+			var err error
+			if turn, err = readDecoded[persistedTurn](ctx, s, run.Settlement); err != nil {
+				return err
+			}
 		}
 		s.addRecentLocked(agentevent.RunSummary{ID: turn.RunID, CommandID: turn.CommandID, ReceiptCursor: run.Receipt.Cursor, Status: turn.Status, Reason: turn.Reason, Output: turn.Output})
 	}

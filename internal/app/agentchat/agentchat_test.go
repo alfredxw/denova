@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -410,5 +411,46 @@ func TestServiceCloseDoesNotBlockOnAdmissionAndClosesStoresAfterDeadline(t *test
 	svc.storeMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected cached stores to be cleared on close, remaining=%d", remaining)
+	}
+}
+
+func TestReleaseActiveRunClosesEvictedProjectStore(t *testing.T) {
+	svc := NewService(nil, nil)
+	t.Cleanup(func() { svc.Close(context.Background()) })
+
+	var evictedStore *session.Store
+	var firstActive *run
+	for i := 0; i <= maxCachedProjectRuntimes; i++ {
+		pid := fmt.Sprintf("proj-%02d", i)
+		dir := t.TempDir()
+		store, err := session.NewStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			evictedStore = store
+		}
+		svc.mu.Lock()
+		svc.projects[pid] = &projectRuntime{store: store, used: uint64(i + 1)}
+		if i == 0 {
+			firstActive = &run{binding: Binding{ProjectID: pid, SessionID: "s1"}}
+			svc.active[bindingKey(firstActive.binding)] = firstActive
+		}
+		svc.mu.Unlock()
+		svc.storeMu.Lock()
+		svc.stores[pid] = cachedProjectSessionStore{dir: dir, store: store, used: uint64(i + 1), pinned: true}
+		svc.storeMu.Unlock()
+	}
+
+	svc.releaseActiveRun(firstActive)
+
+	svc.mu.Lock()
+	_, stillCached := svc.projects["proj-00"]
+	svc.mu.Unlock()
+	if stillCached {
+		t.Fatal("expected oldest idle project runtime to be evicted")
+	}
+	if _, err := evictedStore.List(""); !errors.Is(err, session.ErrSessionClosed) {
+		t.Fatalf("expected evicted project store to be closed, got err=%v", err)
 	}
 }

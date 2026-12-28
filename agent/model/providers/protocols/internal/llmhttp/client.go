@@ -99,9 +99,9 @@ func CallError(ctx context.Context, err error, adapt func(error) error) error {
 	return adapt(err)
 }
 
-// RunStream bridges a streaming producer into a capacity-one pipe with panic recovery.
+// RunStream bridges a streaming producer into a buffered pipe with panic recovery.
 func RunStream(run func(send func(*agentschema.Message, error) bool)) *agentstream.StreamReader[*agentschema.Message] {
-	reader, writer := agentstream.Pipe[*agentschema.Message](1)
+	reader, writer := agentstream.Pipe[*agentschema.Message](32)
 	go func() {
 		defer writer.Close()
 		defer func() {

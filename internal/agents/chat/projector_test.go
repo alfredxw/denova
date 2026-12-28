@@ -503,3 +503,32 @@ func TestContextAnalysisCapacityContinuationAndMiddlewares(t *testing.T) {
 	check(t, err == nil && len(projected.Messages) == 5 && projected.Messages[1].ReasoningContent == "hist reasoning" && projected.Messages[3].ReasoningContent == "cur reasoning" && projected.Messages[4].ToolCallID == "cur" &&
 		err2 == nil && len(norm.Messages) == 3 && ok && metrics == (agentmiddleware.ContextNormalizationMetrics{RepairCount: 1, MessagesBefore: 2, MessagesAfter: 3}), "proj/norm failed")
 }
+
+func TestProjectorStreamingToolTargetLateFieldStaysLinear(t *testing.T) {
+	var emitted []agentrun.Event
+	p := NewPublicEventProjector(nil, ChatRequest{}, agentrun.Options{}, func(ev agentrun.Event) {
+		emitted = append(emitted, ev)
+	})
+	meta := agentEventMetadata{}
+	p.upsertToolInput(meta, "call-1", "prov-1", "", "write_file", 0, nil, `{"content":"`, true)
+	chunk := strings.Repeat("a", 64)
+	started := time.Now()
+	for range 1000 {
+		p.upsertToolInput(meta, "call-1", "prov-1", "", "write_file", 0, nil, chunk, true)
+	}
+	p.upsertToolInput(meta, "call-1", "prov-1", "", "write_file", 0, nil, `","path":"chapters/ch01.md"}`, true)
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("streaming tool target probing took %v (expected linear performance)", elapsed)
+	}
+	var targets []string
+	for _, ev := range emitted {
+		if ev.Type == "tool_target" {
+			if m, _ := ev.Data.(map[string]any); m != nil {
+				if target, _ := m["target"].(string); target != "" {
+					targets = append(targets, target)
+				}
+			}
+		}
+	}
+	check(t, len(targets) == 1 && targets[0] == "chapters/ch01.md", "targets=%v", targets)
+}

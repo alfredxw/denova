@@ -49,7 +49,7 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 		return HistoryPage{}, fmt.Errorf("history page limit must be positive")
 	}
 	var page HistoryPage
-	return page, s.withReadTx(ctx, func(_ *sessionDB, tx *sql.Tx, header sessionHeaderRow) error {
+	return page, s.withReadTx(ctx, func(db *sessionDB, tx *sql.Tx, header sessionHeaderRow) error {
 		total, _, err := queryScalar[int](ctx, tx, `SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND is_visible = 1`, s.ID)
 		if err != nil {
 			return err
@@ -93,22 +93,35 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 		}
 		descRows := make([]rawVisibleRow, 0, len(metaRows))
 		var startedSeqs []int64
-		needExtOps := false
+		var opIDs []string
+		seenOpID := make(map[string]struct{})
+		addOpID := func(id string) {
+			if id == "" {
+				return
+			}
+			if _, ok := seenOpID[id]; !ok {
+				seenOpID[id] = struct{}{}
+				opIDs = append(opIDs, id)
+			}
+		}
 		if len(metaRows) > 0 {
 			endSeq, startSeq := metaRows[0].seq, metaRows[len(metaRows)-1].seq
-			if err := eachRow(ctx, tx, `SELECT seq, kind, role, payload_json, overlay_json, created_at FROM session_entries WHERE session_id = ? AND is_visible = 1 AND seq >= ? AND seq <= ? ORDER BY seq DESC`,
+			if err := eachRow(ctx, tx, `SELECT seq, kind, role, run_id, operation_id, payload_json, overlay_json, created_at FROM session_entries WHERE session_id = ? AND is_visible = 1 AND seq >= ? AND seq <= ? ORDER BY seq DESC`,
 				[]any{s.ID, startSeq, endSeq}, func(rows *sql.Rows) error {
 					var r rawVisibleRow
+					var runID, operationID string
 					var createdNS int64
-					if err := rows.Scan(&r.seq, &r.kind, &r.role, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
+					if err := rows.Scan(&r.seq, &r.kind, &r.role, &runID, &operationID, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
 						return err
 					}
 					r.createdAt = time.Unix(0, createdNS).UTC()
-					if r.kind == entryKindMessage || r.kind == entryKindExternal {
-						needExtOps = true
-					}
-					if r.kind == entryKindExternal && r.role == string(externaljournal.ToolStarted) {
-						startedSeqs = append(startedSeqs, r.seq)
+					if r.kind == entryKindMessage {
+						addOpID(runID)
+					} else if r.kind == entryKindExternal {
+						addOpID(operationID)
+						if r.role == string(externaljournal.ToolStarted) {
+							startedSeqs = append(startedSeqs, r.seq)
+						}
 					}
 					descRows = append(descRows, r)
 					return nil
@@ -117,8 +130,8 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 			}
 		}
 		var extOps map[string]externalOpMeta
-		if needExtOps {
-			extOps, err = loadExternalOpMetaQuery(ctx, tx, s.ID)
+		if len(opIDs) > 0 {
+			extOps, err = loadExternalOpMetaByIDsQuery(ctx, tx, s.ID, opIDs)
 			if err != nil {
 				return err
 			}
@@ -173,7 +186,7 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 				delete(pendingByRun, e.RunID)
 			}
 		}
-		if err := hydrateNativeAskSlotsQuery(ctx, tx, s.ID, askSlots); err != nil {
+		if err := hydrateNativeAskSlotsQuery(ctx, db, tx, s.ID, askSlots); err != nil {
 			return err
 		}
 		page = HistoryPage{Entries: entries, NextBefore: actualStart, HasMore: actualStart > 0, Total: total}
@@ -192,6 +205,32 @@ func loadExternalOpMetaQuery(ctx context.Context, q sqlQuerier, sessionID string
 			}
 			if ops == nil {
 				ops = make(map[string]externalOpMeta)
+			}
+			ops[opID] = externalOpMeta{commandID: cmdID, status: externaljournal.Status(status), acceptedSeq: acceptedSeq}
+			return nil
+		})
+}
+
+func loadExternalOpMetaByIDsQuery(ctx context.Context, q sqlQuerier, sessionID string, opIDs []string) (map[string]externalOpMeta, error) {
+	if len(opIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(opIDs)), ",")
+	args := make([]any, 0, len(opIDs)+1)
+	args = append(args, sessionID)
+	for _, id := range opIDs {
+		args = append(args, id)
+	}
+	var ops map[string]externalOpMeta
+	return ops, eachRow(ctx, q, `SELECT operation_id, command_id, status, accepted_seq FROM external_operations WHERE session_id = ? AND operation_id IN (`+placeholders+`)`,
+		args, func(rows *sql.Rows) error {
+			var opID, cmdID, status string
+			var acceptedSeq int64
+			if err := rows.Scan(&opID, &cmdID, &status, &acceptedSeq); err != nil {
+				return err
+			}
+			if ops == nil {
+				ops = make(map[string]externalOpMeta, len(opIDs))
 			}
 			ops[opID] = externalOpMeta{commandID: cmdID, status: externaljournal.Status(status), acceptedSeq: acceptedSeq}
 			return nil
@@ -293,11 +332,51 @@ func decodeVisibleHistoryRow(kind, payloadJSON, finishedPayload string, createdA
 }
 
 func displayEventToHistoryEntry(d DisplayEvent, fallbackCreated time.Time) HistoryEntry {
-	entry, _ := convertViaJSON[HistoryEntry](d)
-	entry.Type, entry.DisplaySegmentID, entry.CreatedAt = entryKindMessage, entry.ID, nonZeroTime(entry.CreatedAt, fallbackCreated)
-	return entry
+	return HistoryEntry{
+		Type:                   entryKindMessage,
+		ID:                     d.ID,
+		DisplaySegmentID:       d.ID,
+		DisplayPhase:           d.DisplayPhase,
+		Phase:                  d.Phase,
+		RuntimeManaged:         d.RuntimeManaged,
+		Role:                   d.Role,
+		Content:                d.Content,
+		Name:                   d.Name,
+		Args:                   d.Args,
+		Status:                 d.Status,
+		Result:                 d.Result,
+		ToolPresentation:       d.ToolPresentation,
+		Illustration:           d.Illustration,
+		Ask:                    d.Ask,
+		CreatedAt:              nonZeroTime(d.CreatedAt, fallbackCreated),
+		RunID:                  d.RunID,
+		AgentKind:              d.AgentKind,
+		AgentName:              d.AgentName,
+		RootAgentName:          d.RootAgentName,
+		RunPath:                slices.Clone(d.RunPath),
+		SubAgent:               d.SubAgent,
+		SubAgentSessionID:      d.SubAgentSessionID,
+		SubAgentType:           d.SubAgentType,
+		PromptTokens:           d.PromptTokens,
+		CachedPromptTokens:     d.CachedPromptTokens,
+		CacheWritePromptTokens: d.CacheWritePromptTokens,
+		UncachedPromptTokens:   d.UncachedPromptTokens,
+		CacheHitRate:           d.CacheHitRate,
+		CompletionTokens:       d.CompletionTokens,
+		ReasoningTokens:        d.ReasoningTokens,
+		TotalTokens:            d.TotalTokens,
+		ModelCalls:             d.ModelCalls,
+		GeneratedBytes:         d.GeneratedBytes,
+		UsageCalls:             slices.Clone(d.UsageCalls),
+		RunStartedAt:           d.RunStartedAt,
+		RunFinishedAt:          d.RunFinishedAt,
+		DurationMS:             d.DurationMS,
+		RunStatus:              d.RunStatus,
+		compactionFields:       d.compactionFields,
+		AgentCycle:             d.AgentCycle,
+	}
 }
-func hydrateNativeAskSlotsQuery(ctx context.Context, q sqlQuerier, sessionID string, slots []askSlot) error {
+func hydrateNativeAskSlotsQuery(ctx context.Context, db *sessionDB, q sqlQuerier, sessionID string, slots []askSlot) error {
 	if len(slots) == 0 {
 		return nil
 	}
@@ -311,7 +390,7 @@ func hydrateNativeAskSlotsQuery(ctx context.Context, q sqlQuerier, sessionID str
 	}
 	resolved, finished := make(map[string]agentinteraction.InteractionResolution), make(map[string]bool)
 	for _, key := range keys {
-		idx, err := loadOrRebuildRecoveryIndex(ctx, q, key)
+		idx, err := loadOrRebuildRecoveryIndexCached(ctx, db, q, key)
 		if err != nil {
 			return err
 		}

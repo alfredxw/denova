@@ -54,6 +54,7 @@ CREATE INDEX IF NOT EXISTS idx_entries_session_canonical ON session_entries(sess
 CREATE INDEX IF NOT EXISTS idx_entries_session_entry_id ON session_entries(session_id, entry_id) WHERE entry_id != '';
 CREATE INDEX IF NOT EXISTS idx_entries_session_cmd ON session_entries(session_id, command_id) WHERE command_id != '';
 CREATE INDEX IF NOT EXISTS idx_entries_session_ext ON session_entries(session_id, kind, seq ASC) WHERE kind = 'external';
+CREATE INDEX IF NOT EXISTS idx_entries_session_token_usage ON session_entries(session_id) WHERE kind = 'display' AND role = 'token_usage';
 CREATE TABLE IF NOT EXISTS external_operations (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, operation_id TEXT NOT NULL, command_id TEXT NOT NULL, input_command_id TEXT NOT NULL DEFAULT '', guidance_count INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL, config_revision INTEGER NOT NULL, status TEXT NOT NULL, accepted_seq INTEGER NOT NULL, closed_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, operation_id));
 CREATE INDEX IF NOT EXISTS idx_ext_ops_session_status ON external_operations(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_ext_ops_session_accepted ON external_operations(session_id, accepted_seq);
@@ -93,6 +94,7 @@ type (
 	Store struct {
 		dir      string
 		mu       sync.Mutex
+		closed   bool
 		db       *sessionDB
 		cache    map[string]*Session
 		used     map[string]uint64
@@ -116,6 +118,9 @@ func NewStore(dir string) (*Store, error) {
 	return &Store{dir: db.dir, db: db, cache: map[string]*Session{}, used: map[string]uint64{}}, nil
 }
 func (s *Store) ensureDBLocked() (*sessionDB, error) {
+	if s.closed {
+		return nil, ErrSessionClosed
+	}
 	if s.db != nil {
 		return s.db, nil
 	}
@@ -216,13 +221,27 @@ func (s *Store) Exists(id string) bool {
 	return false
 }
 func (s *Store) RecentRuntimeConfig(agentKind, excludeID string) (conversationconfig.Config, bool, error) {
-	metas, err := s.List("")
-	for _, m := range metas {
-		if m.ID != excludeID && m.RuntimeConfig != nil && m.RuntimeConfig.AgentKind == agentKind {
-			return *m.RuntimeConfig, true, err
+	db, err := s.ensureDB()
+	if err != nil {
+		return conversationconfig.Config{}, false, err
+	}
+	rows, err := db.reader.QueryContext(context.Background(),
+		`SELECT runtime_config_json FROM sessions WHERE id != ? AND runtime_config_revision > 0 AND runtime_config_json != '' ORDER BY updated_at DESC, id ASC`,
+		excludeID)
+	if err != nil {
+		return conversationconfig.Config{}, false, wrapErr("recent runtime config", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cfgJSON string
+		if scanErr := rows.Scan(&cfgJSON); scanErr != nil {
+			return conversationconfig.Config{}, false, wrapErr("recent runtime config", scanErr)
+		}
+		if cfg, decErr := decodeJSONString[conversationconfig.Config](cfgJSON); decErr == nil && cfg.AgentKind == agentKind {
+			return cfg, true, nil
 		}
 	}
-	return conversationconfig.Config{}, false, err
+	return conversationconfig.Config{}, false, wrapErr("recent runtime config", rows.Err())
 }
 func (s *Store) List(activeID string) ([]SessionMeta, error) {
 	db, err := s.ensureDB()
@@ -347,6 +366,7 @@ func (s *Store) Close() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	var result error
 	for id := range s.cache {
 		result = errors.Join(result, s.closeCachedLocked(id))
@@ -457,7 +477,7 @@ func withExistingDB(dir string, fn func(*sessionDB) error) error {
 	return fn(db)
 }
 func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
-	baseURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/")}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&"
+	baseURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/")}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&"
 	openPool := func(params string, conns int) (*sql.DB, error) {
 		pool, err := sql.Open("sqlite", baseURI+params)
 		if err == nil {
@@ -466,7 +486,7 @@ func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
 		}
 		return pool, err
 	}
-	writer, err := openPool("_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", 1)
+	writer, err := openPool("_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)", 1)
 	if err != nil {
 		return nil, fmt.Errorf("open session sqlite writer: %w", err)
 	}
@@ -481,13 +501,18 @@ func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
 			_ = writer.Close()
 			return nil, fmt.Errorf("update session sqlite user_version: %w", err)
 		}
-	} else if userVer < sessionSchemaUserVer {
-		if err := migrateSessionDB(context.Background(), writer, dbPath, userVer); err != nil {
-			_ = writer.Close()
-			return nil, err
+	} else {
+		if userVer < sessionSchemaUserVer {
+			if err := migrateSessionDB(context.Background(), writer, dbPath, userVer); err != nil {
+				_ = writer.Close()
+				return nil, err
+			}
+		}
+		if _, err := writer.Exec(`CREATE INDEX IF NOT EXISTS idx_entries_session_token_usage ON session_entries(session_id) WHERE kind = 'display' AND role = 'token_usage'`); err != nil {
+			slog.Warn("[agents/session] ensure token_usage partial index failed", "path", dbPath, "error", err)
 		}
 	}
-	reader, err := openPool("_pragma=query_only(ON)", 4)
+	reader, err := openPool("_pragma=query_only(ON)&_pragma=cache_size(-8192)", 2)
 	if err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("open session sqlite reader: %w", err)
@@ -564,14 +589,19 @@ func (db *sessionDB) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) er
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("begin sqlite transaction: %w", err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
 	if err := fn(conn); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return fmt.Errorf("commit sqlite transaction: %w", err)
 	}
+	committed = true
 	for _, hook := range db.afterCommit {
 		hook()
 	}

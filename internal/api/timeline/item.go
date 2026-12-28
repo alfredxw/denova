@@ -80,8 +80,15 @@ func (m *ItemMetadata) isEmpty() bool {
 	if m == nil {
 		return true
 	}
-	raw, err := json.Marshal(m)
-	return err == nil && string(raw) == "{}"
+	return m.CreatedAt == "" && m.DisplayRole == "" && m.DisplayPhase == "" &&
+		m.HistoryType == "" && m.RunID == "" && m.AgentCycle == 0 &&
+		m.DisplaySegmentID == "" && m.CanonicalMessageID == "" &&
+		m.AgentKind == "" && m.AgentName == "" && m.RootAgentName == "" &&
+		len(m.RunPath) == 0 && !m.SubAgent && m.SubAgentSessionID == "" &&
+		m.SubAgentType == "" && m.ProviderCallID == "" && m.ParentCallID == "" &&
+		m.TurnID == "" && m.NavigationTurnID == "" && m.TurnVersions == nil &&
+		m.TurnVersionIndex == nil && len(m.UserReferences) == 0 &&
+		m.ToolPresentation == nil && len(m.Attachments) == 0
 }
 
 // Item is the single strongly-typed timeline unit shared by history pagination and live SSE streaming.
@@ -411,6 +418,214 @@ func toMap(value any) map[string]any {
 		return map[string]any{}
 	}
 	return out
+}
+
+// asMapReadOnly returns the underlying map directly when possible so streaming
+// hot paths avoid cloning per-token event payloads that are only read.
+func asMapReadOnly(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	if m, ok := value.(map[string]any); ok {
+		return m
+	}
+	return toMap(value)
+}
+
+func decodeFieldJSON[T any](value any) (T, bool) {
+	var out T
+	if value == nil {
+		return out, false
+	}
+	if direct, ok := value.(T); ok {
+		return direct, true
+	}
+	raw, err := json.Marshal(value)
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		return out, false
+	}
+	return out, true
+}
+
+func readIntField(data map[string]any, key string) (int, bool) {
+	v, ok := data[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case int32:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil {
+			return int(parsed), true
+		}
+	}
+	return 0, false
+}
+
+func itemMetadataFromDataDirect(data map[string]any) *ItemMetadata {
+	if len(data) == 0 {
+		return nil
+	}
+	str := func(key string) string {
+		s, _ := data[key].(string)
+		return s
+	}
+	var meta ItemMetadata
+	meta.CreatedAt = str("created_at")
+	meta.DisplayRole = str("display_role")
+	meta.DisplayPhase = str("display_phase")
+	meta.HistoryType = str("history_type")
+	meta.RunID = str("run_id")
+	if cycle, ok := readIntField(data, "agent_cycle"); ok {
+		meta.AgentCycle = cycle
+	}
+	meta.DisplaySegmentID = str("display_segment_id")
+	meta.CanonicalMessageID = str("canonical_message_id")
+	meta.AgentKind = str("agent_kind")
+	meta.AgentName = str("agent_name")
+	meta.RootAgentName = str("root_agent_name")
+	if rawPath, ok := data["run_path"]; ok && rawPath != nil {
+		meta.RunPath = readStringSlice(rawPath)
+	}
+	if sub, ok := data["subagent"].(bool); ok {
+		meta.SubAgent = sub
+	}
+	meta.SubAgentSessionID = str("subagent_session_id")
+	meta.SubAgentType = str("subagent_type")
+	meta.ProviderCallID = str("provider_call_id")
+	meta.ParentCallID = str("parent_call_id")
+	meta.TurnID = str("turn_id")
+	meta.NavigationTurnID = str("navigation_turn_id")
+	if tv, ok := data["turn_versions"]; ok && tv != nil {
+		meta.TurnVersions = tv
+	}
+	if idx, ok := readIntField(data, "turn_version_index"); ok {
+		meta.TurnVersionIndex = &idx
+	}
+	if rawRefs, ok := data["user_references"]; ok && rawRefs != nil {
+		if refs, ok := decodeFieldJSON[[]appsvc.AgentSessionUserMessageReference](rawRefs); ok && len(refs) > 0 {
+			meta.UserReferences = slices.Clone(refs)
+		}
+	}
+	if rawPres, ok := data["tool_presentation"]; ok && rawPres != nil {
+		switch p := rawPres.(type) {
+		case *agenttool.ToolPresentation:
+			if p != nil {
+				if norm, err := p.Normalize(); err == nil {
+					meta.ToolPresentation = &norm
+				}
+			}
+		case agenttool.ToolPresentation:
+			if norm, err := p.Normalize(); err == nil {
+				meta.ToolPresentation = &norm
+			}
+		default:
+			if decoded, ok := decodeFieldJSON[agenttool.ToolPresentation](rawPres); ok {
+				if norm, err := decoded.Normalize(); err == nil {
+					meta.ToolPresentation = &norm
+				}
+			}
+		}
+	}
+	if rawAtts, ok := data["attachments"]; ok && rawAtts != nil {
+		if atts, ok := decodeFieldJSON[[]agentattachment.Descriptor](rawAtts); ok && len(atts) > 0 {
+			meta.Attachments = slices.Clone(atts)
+		}
+	}
+	if meta.isEmpty() {
+		return nil
+	}
+	return &meta
+}
+
+func mergeItemMetadataDirect(base, next *ItemMetadata) *ItemMetadata {
+	if base == nil {
+		return cloneItemMetadata(next)
+	}
+	if next == nil {
+		return base
+	}
+	m := cloneItemMetadata(base)
+	if next.CreatedAt != "" {
+		m.CreatedAt = next.CreatedAt
+	}
+	if next.DisplayRole != "" {
+		m.DisplayRole = next.DisplayRole
+	}
+	if next.DisplayPhase != "" {
+		m.DisplayPhase = next.DisplayPhase
+	}
+	if next.HistoryType != "" {
+		m.HistoryType = next.HistoryType
+	}
+	if next.RunID != "" {
+		m.RunID = next.RunID
+	}
+	if next.AgentCycle != 0 {
+		m.AgentCycle = next.AgentCycle
+	}
+	if next.DisplaySegmentID != "" {
+		m.DisplaySegmentID = next.DisplaySegmentID
+	}
+	if next.CanonicalMessageID != "" {
+		m.CanonicalMessageID = next.CanonicalMessageID
+	}
+	if next.AgentKind != "" {
+		m.AgentKind = next.AgentKind
+	}
+	if next.AgentName != "" {
+		m.AgentName = next.AgentName
+	}
+	if next.RootAgentName != "" {
+		m.RootAgentName = next.RootAgentName
+	}
+	if len(next.RunPath) > 0 {
+		m.RunPath = slices.Clone(next.RunPath)
+	}
+	if next.SubAgent {
+		m.SubAgent = true
+	}
+	if next.SubAgentSessionID != "" {
+		m.SubAgentSessionID = next.SubAgentSessionID
+	}
+	if next.SubAgentType != "" {
+		m.SubAgentType = next.SubAgentType
+	}
+	if next.ProviderCallID != "" {
+		m.ProviderCallID = next.ProviderCallID
+	}
+	if next.ParentCallID != "" {
+		m.ParentCallID = next.ParentCallID
+	}
+	if next.TurnID != "" {
+		m.TurnID = next.TurnID
+	}
+	if next.NavigationTurnID != "" {
+		m.NavigationTurnID = next.NavigationTurnID
+	}
+	if next.TurnVersions != nil {
+		m.TurnVersions = next.TurnVersions
+	}
+	if next.TurnVersionIndex != nil {
+		m.TurnVersionIndex = new(*next.TurnVersionIndex)
+	}
+	if len(next.UserReferences) > 0 {
+		m.UserReferences = slices.Clone(next.UserReferences)
+	}
+	if next.ToolPresentation != nil {
+		m.ToolPresentation = new(*next.ToolPresentation)
+	}
+	if len(next.Attachments) > 0 {
+		m.Attachments = slices.Clone(next.Attachments)
+	}
+	return m
 }
 
 func firstNonEmpty(values ...string) string {

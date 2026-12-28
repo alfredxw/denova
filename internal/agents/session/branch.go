@@ -399,7 +399,7 @@ func captureBranchSnapshot(ctx context.Context, db *sessionDB, sourceID, targetM
 			closedRecord.CreatedAt = nonZeroTime(targetCreated, closedRecord.CreatedAt)
 			items = append(items, branchItem{seq: targetSeq, kind: entryKindExternal, payload: &closedRecord, createdAt: targetCreated})
 		}
-		if err := bakeBranchNativeAsks(ctx, tx, sourceID, items); err != nil {
+		if err := bakeBranchNativeAsks(ctx, db, tx, sourceID, items); err != nil {
 			return fmt.Errorf("bake historical ask answers: %w", err)
 		}
 		capStreams, err := loadBranchCapabilityStreams(ctx, tx, sourceID, targetSeq)
@@ -408,14 +408,14 @@ func captureBranchSnapshot(ctx context.Context, db *sessionDB, sourceID, targetM
 	})
 }
 
-func bakeBranchNativeAsks(ctx context.Context, q sqlQuerier, sourceID string, items []branchItem) error {
+func bakeBranchNativeAsks(ctx context.Context, db *sessionDB, q sqlQuerier, sourceID string, items []branchItem) error {
 	var slots []askSlot
 	for i := range items {
 		if d, ok := items[i].payload.(*DisplayEvent); ok && d.Ask != nil && d.Ask.Status == AskPending {
 			slots = append(slots, askSlot{runID: d.RunID, status: &d.Status, ask: d.Ask})
 		}
 	}
-	if err := hydrateNativeAskSlotsQuery(ctx, q, sourceID, slots); err != nil {
+	if err := hydrateNativeAskSlotsQuery(ctx, db, q, sourceID, slots); err != nil {
 		return err
 	}
 	now := time.Now().UTC()

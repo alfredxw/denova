@@ -283,6 +283,11 @@ type continuationState struct {
 }
 
 func (s *continuationState) add(raw string) error {
+	// Skip JSON decoding on plain text/reasoning deltas that cannot carry
+	// continuation metadata or tool call IDs.
+	if raw == "" || (!strings.Contains(raw, `"extra_content"`) && !strings.Contains(raw, `"tool_calls"`)) {
+		return nil
+	}
 	var msg struct {
 		ExtraContent *json.RawMessage `json:"extra_content"`
 		ToolCalls    []struct {

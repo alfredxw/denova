@@ -562,12 +562,41 @@ func httpProxyFromEnvironment(environment []string) func(*url.URL) (*url.URL, er
 	return cfg.ProxyFunc()
 }
 
-// WithSystemProxy fills GUI-launch proxy defaults from the host OS. Explicit
-// process values win, including empty values that disable a system default.
-func WithSystemProxy(ctx context.Context, environment []string) []string {
+var (
+	systemProxyCacheMu      sync.Mutex
+	systemProxyCacheValues  []string
+	systemProxyCacheExpires time.Time
+)
+
+const systemProxyCacheTTL = 30 * time.Second
+
+func cachedSystemProxyEnvironment(ctx context.Context) ([]string, error) {
+	now := time.Now()
+	systemProxyCacheMu.Lock()
+	if now.Before(systemProxyCacheExpires) {
+		cached := append([]string(nil), systemProxyCacheValues...)
+		systemProxyCacheMu.Unlock()
+		return cached, nil
+	}
+	systemProxyCacheMu.Unlock()
+
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	defaults, err := systemProxyEnvironment(probe)
+	if err != nil {
+		return nil, err
+	}
+	systemProxyCacheMu.Lock()
+	systemProxyCacheValues = append([]string(nil), defaults...)
+	systemProxyCacheExpires = time.Now().Add(systemProxyCacheTTL)
+	systemProxyCacheMu.Unlock()
+	return defaults, nil
+}
+
+// WithSystemProxy fills GUI-launch proxy defaults from the host OS. Explicit
+// process values win, including empty values that disable a system default.
+func WithSystemProxy(ctx context.Context, environment []string) []string {
+	defaults, err := cachedSystemProxyEnvironment(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "[hostruntime] system proxy lookup failed; using inherited environment", "error", err)
 	}

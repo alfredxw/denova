@@ -8,6 +8,8 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
+	"sync"
+	"time"
 	"unicode"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -74,19 +76,40 @@ func (estimator InputEstimator) Estimate(messages []*agentschema.Message, tools 
 	return size, nil
 }
 
+type cachedImageDimensions struct {
+	size    int64
+	modTime time.Time
+	config  image.Config
+}
+
+var (
+	imageDimensionsMu    sync.RWMutex
+	imageDimensionsCache = map[string]cachedImageDimensions{}
+)
+
+const maxCachedImageDimensions = 256
+
 func attachmentImageSize(attachment agentschema.Attachment) (image.Config, error) {
-	file, err := os.Open(agentschema.AttachmentFilePath(attachment))
+	path := agentschema.AttachmentFilePath(attachment)
+	info, err := os.Stat(path)
 	if err != nil {
 		return image.Config{}, fmt.Errorf("inspect attached image %q: %w", attachment.Name, err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return image.Config{}, fmt.Errorf("stat attached image %q: %w", attachment.Name, err)
 	}
 	if !info.Mode().IsRegular() {
 		return image.Config{}, fmt.Errorf("attached image %q is not a regular file", attachment.Name)
 	}
+	imageDimensionsMu.RLock()
+	if cached, ok := imageDimensionsCache[path]; ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		imageDimensionsMu.RUnlock()
+		return cached.config, nil
+	}
+	imageDimensionsMu.RUnlock()
+
+	file, err := os.Open(path)
+	if err != nil {
+		return image.Config{}, fmt.Errorf("inspect attached image %q: %w", attachment.Name, err)
+	}
+	defer file.Close()
 	config, _, err := image.DecodeConfig(file)
 	if err != nil {
 		return image.Config{}, fmt.Errorf("decode attached image %q dimensions: %w", attachment.Name, err)
@@ -94,6 +117,12 @@ func attachmentImageSize(attachment agentschema.Attachment) (image.Config, error
 	if config.Width <= 0 || config.Height <= 0 {
 		return image.Config{}, fmt.Errorf("attached image %q has invalid dimensions", attachment.Name)
 	}
+	imageDimensionsMu.Lock()
+	if len(imageDimensionsCache) >= maxCachedImageDimensions {
+		clear(imageDimensionsCache)
+	}
+	imageDimensionsCache[path] = cachedImageDimensions{size: info.Size(), modTime: info.ModTime(), config: config}
+	imageDimensionsMu.Unlock()
 	return config, nil
 }
 
@@ -126,8 +155,23 @@ func EstimateMessageTextTokens(message *agentschema.Message) int {
 	}
 	tokens := 4 + EstimateTextTokens(string(message.Role))
 	bodyTokens := EstimateTextTokens(content) + EstimateTextTokens(message.ReasoningContent)
-	for _, value := range []any{message.ToolCalls, message.MultiContent, message.UserInputMultiContent, message.AssistantGenMultiContent} {
-		if encoded, err := json.Marshal(value); err == nil && string(encoded) != "null" && string(encoded) != "[]" {
+	if len(message.ToolCalls) > 0 {
+		if encoded, err := json.Marshal(message.ToolCalls); err == nil {
+			bodyTokens += EstimateTextTokens(string(encoded))
+		}
+	}
+	if len(message.MultiContent) > 0 {
+		if encoded, err := json.Marshal(message.MultiContent); err == nil {
+			bodyTokens += EstimateTextTokens(string(encoded))
+		}
+	}
+	if len(message.UserInputMultiContent) > 0 {
+		if encoded, err := json.Marshal(message.UserInputMultiContent); err == nil {
+			bodyTokens += EstimateTextTokens(string(encoded))
+		}
+	}
+	if len(message.AssistantGenMultiContent) > 0 {
+		if encoded, err := json.Marshal(message.AssistantGenMultiContent); err == nil {
 			bodyTokens += EstimateTextTokens(string(encoded))
 		}
 	}
@@ -207,8 +251,10 @@ func EstimateTextTokens(content string) int {
 
 func EstimateRequestTextTokens(messages []*agentschema.Message, tools []*agentschema.ToolInfo) int {
 	tokens := EstimateMessagesTextTokens(messages)
-	if encoded, err := json.Marshal(tools); err == nil && string(encoded) != "null" {
-		tokens += EstimateTextTokens(string(encoded))
+	if len(tools) > 0 {
+		if encoded, err := json.Marshal(tools); err == nil {
+			tokens += EstimateTextTokens(string(encoded))
+		}
 	}
 	return max(1, tokens)
 }

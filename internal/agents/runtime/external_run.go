@@ -296,6 +296,22 @@ func (run *ExternalRun) deliverFollowUps() {
 	if run.cancel == nil {
 		return
 	}
+	state, readErr := c.read(context.Background())
+	if readErr == nil {
+		if state.Phase != agentrun.RunPhaseRunning || state.Current == nil {
+			return
+		}
+		hasFollowUp := false
+		for _, in := range state.Queue {
+			if in.Delivery == agentrun.DeliveryFollowUp {
+				hasFollowUp = true
+				break
+			}
+		}
+		if !hasFollowUp {
+			return
+		}
+	}
 	delivered := false
 	err := c.update(context.Background(), func(st *externalControlState) error {
 		if st.Phase != agentrun.RunPhaseRunning || st.Current == nil {

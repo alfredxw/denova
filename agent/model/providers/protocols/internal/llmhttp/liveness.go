@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	agentasync "github.com/alfredxw/denova/agent/internal/async"
@@ -80,6 +81,7 @@ func sharedDefaultTransport() *http.Transport {
 			},
 		}
 		t.DialContext = dialer.DialContext
+		t.MaxIdleConnsPerHost = 32
 		t.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
 		t.ExpectContinueTimeout = defaultExpectContinueTimeout
 		t.ResponseHeaderTimeout = 0 // Enforced per-attempt by livenessTransport.
@@ -193,12 +195,16 @@ type idleTimeoutReadCloser struct {
 	cancel    context.CancelCauseFunc
 	timeout   time.Duration
 	host      string
+	startTime time.Time
 
-	mu           sync.Mutex
-	timer        *time.Timer
-	lastActivity time.Time
-	closed       bool
-	timedOut     bool
+	// lastActivityOffsetNano stores monotonic nanoseconds since startTime so
+	// Read avoids mutex locking and timer heap churn on every streamed chunk.
+	lastActivityOffsetNano atomic.Int64
+
+	mu       sync.Mutex
+	timer    *time.Timer
+	closed   bool
+	timedOut bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -206,12 +212,12 @@ type idleTimeoutReadCloser struct {
 
 func newIdleTimeoutReadCloser(body io.ReadCloser, parentCtx context.Context, cancel context.CancelCauseFunc, timeout time.Duration, host string) *idleTimeoutReadCloser {
 	r := &idleTimeoutReadCloser{
-		body:         body,
-		parentCtx:    parentCtx,
-		cancel:       cancel,
-		timeout:      timeout,
-		host:         host,
-		lastActivity: time.Now(),
+		body:      body,
+		parentCtx: parentCtx,
+		cancel:    cancel,
+		timeout:   timeout,
+		host:      host,
+		startTime: time.Now(),
 	}
 	if timeout > 0 {
 		r.timer = time.AfterFunc(timeout, r.onTimeout)
@@ -230,7 +236,8 @@ func (r *idleTimeoutReadCloser) onTimeout() {
 		r.mu.Unlock()
 		return
 	}
-	if remaining := r.timeout - time.Since(r.lastActivity); remaining > 0 {
+	idleFor := time.Since(r.startTime) - time.Duration(r.lastActivityOffsetNano.Load())
+	if remaining := r.timeout - idleFor; remaining > 0 {
 		if r.timer != nil {
 			r.timer.Reset(remaining)
 		}
@@ -250,14 +257,7 @@ func (r *idleTimeoutReadCloser) onTimeout() {
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 	n, err := r.body.Read(p)
 	if n > 0 {
-		r.mu.Lock()
-		if !r.closed {
-			r.lastActivity = time.Now()
-			if r.timer != nil {
-				r.timer.Reset(r.timeout)
-			}
-		}
-		r.mu.Unlock()
+		r.lastActivityOffsetNano.Store(int64(time.Since(r.startTime)))
 		agentasync.TouchIdleActivity(r.parentCtx)
 	}
 	if err == nil {

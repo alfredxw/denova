@@ -522,8 +522,47 @@ func (agent *modelToolLoop) callModel(
 		projector = newToolInputProjector(ctx, responseOrdinal, registry.Snapshots(), source)
 	}
 	chunks := make([]*agentschema.Message, 0, 16)
+	type streamRecvResult struct {
+		chunk *agentschema.Message
+		err   error
+	}
+	// Run a single reader goroutine for the lifetime of this stream so every
+	// token avoids spawning a fresh goroutine while still isolating streams
+	// whose Recv ignores Close on context cancellation.
+	recvCh := make(chan streamRecvResult, 32)
+	recvDone := make(chan struct{})
+	defer close(recvDone)
+	agentasync.SafeGo(func() {
+		for {
+			chunk, recvErr := stream.Recv()
+			select {
+			case recvCh <- streamRecvResult{chunk: chunk, err: recvErr}:
+			case <-recvDone:
+				return
+			}
+			if recvErr != nil {
+				return
+			}
+		}
+	}, func(panicErr error) {
+		select {
+		case recvCh <- streamRecvResult{err: panicErr}:
+		case <-recvDone:
+		}
+	})
 	for {
-		chunk, recvErr := agentasync.AwaitContextCall(ctx, stream.Recv, stream.Close, nil)
+		var res streamRecvResult
+		select {
+		case res = <-recvCh:
+			if err := ctx.Err(); err != nil {
+				closeStream()
+				return nil, err, len(chunks) > 0, nil
+			}
+		case <-ctx.Done():
+			closeStream()
+			return nil, ctx.Err(), len(chunks) > 0, nil
+		}
+		chunk, recvErr := res.chunk, res.err
 		if errors.Is(recvErr, io.EOF) {
 			if len(chunks) == 0 {
 				return nil, errors.New("model stream ended before first message chunk"), false, nil

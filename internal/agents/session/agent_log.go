@@ -227,7 +227,7 @@ func (l *sqliteAgentLog) Delete(ctx context.Context) error {
 }
 func (l *sqliteAgentLog) Recovery(ctx context.Context) (out *agent.RecoveryIndex, err error) {
 	return out, l.withLock(ctx, false, func(ctx context.Context) error {
-		idx, loadErr := loadOrRebuildRecoveryIndex(ctx, l.db.reader, l.canonicalKey)
+		idx, loadErr := loadOrRebuildRecoveryIndexCached(ctx, l.db, l.db.reader, l.canonicalKey)
 		if loadErr == nil && l.readOnly {
 			idx = idx.Current()
 		}
@@ -241,6 +241,28 @@ func (l *sqliteAgentLog) ReadRecord(ctx context.Context, revision agentsession.R
 			return fmt.Errorf("agent session record revision %d not found", revision)
 		}
 		return err
+	})
+}
+func (l *sqliteAgentLog) ReadRecords(ctx context.Context, revisions []agentsession.Revision) (out map[agentsession.Revision]agentsession.Record, err error) {
+	if len(revisions) == 0 {
+		return map[agentsession.Revision]agentsession.Record{}, nil
+	}
+	return out, l.withLock(ctx, false, func(ctx context.Context) error {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(revisions)), ",")
+		args := make([]any, 0, len(revisions)+1)
+		args = append(args, l.canonicalKey)
+		for _, rev := range revisions {
+			args = append(args, int64(rev))
+		}
+		out = make(map[agentsession.Revision]agentsession.Record, len(revisions))
+		return eachRow(ctx, l.db.reader, `SELECT revision, kind, version, data_json FROM agent_log_records WHERE canonical_key = ? AND revision IN (`+placeholders+`)`, args, func(rows *sql.Rows) error {
+			rec, scanErr := scanAgentRecord(rows.Scan)
+			if scanErr != nil {
+				return scanErr
+			}
+			out[rec.Revision] = rec
+			return nil
+		})
 	})
 }
 
@@ -267,6 +289,19 @@ func loadAgentSessionRevisions(ctx context.Context, q sqlQuerier, canonicalKey s
 		return 0, 0, false, nil
 	}
 	return rev, recoveryRev, err == nil, err
+}
+
+func (db *sessionDB) getRecoveryCache(canonicalKey string, expectedRev agentsession.Revision) *agent.RecoveryIndex {
+	if db == nil {
+		return nil
+	}
+	db.recoveryMu.Lock()
+	defer db.recoveryMu.Unlock()
+	idx := db.recoveryCache[canonicalKey]
+	if idx == nil || idx.Revision != expectedRev {
+		return nil
+	}
+	return idx.Clone()
 }
 
 func (db *sessionDB) takeRecoveryCache(canonicalKey string) *agent.RecoveryIndex {
@@ -352,6 +387,24 @@ func loadOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey 
 		return &agent.RecoveryIndex{}, err
 	}
 	return decodeOrRebuildRecoveryIndex(ctx, q, canonicalKey, rev, recoveryRev, recoveryJSON)
+}
+
+func loadOrRebuildRecoveryIndexCached(ctx context.Context, db *sessionDB, q sqlQuerier, canonicalKey string) (*agent.RecoveryIndex, error) {
+	rev, _, exists, err := loadAgentSessionRevisions(ctx, q, canonicalKey)
+	if err != nil || !exists {
+		return &agent.RecoveryIndex{}, err
+	}
+	if cached := db.getRecoveryCache(canonicalKey, agentsession.Revision(rev)); cached != nil {
+		return cached, nil
+	}
+	idx, err := loadOrRebuildRecoveryIndex(ctx, q, canonicalKey)
+	if err != nil {
+		return nil, err
+	}
+	if db != nil && idx.Revision == agentsession.Revision(rev) {
+		db.putRecoveryCache(canonicalKey, idx.Clone())
+	}
+	return idx, nil
 }
 
 func isSettlementAgentRecord(rec agentsession.Record) bool {

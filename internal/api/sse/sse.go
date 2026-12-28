@@ -290,54 +290,100 @@ func coalesceTaskEvents(events []apptask.Event) []apptask.Event {
 		return slices.Clone(events)
 	}
 	out := make([]apptask.Event, 0, len(events))
-	for _, item := range events {
-		if n := len(out); n > 0 {
-			if merged, ok := mergeTaskEvents(out[n-1], item); ok {
-				out[n-1] = merged
-				continue
-			}
+	for i := 0; i < len(events); {
+		first := events[i]
+		field := coalescedTaskEventField(first.Event.Type)
+		if field == "" || i+1 >= len(events) {
+			out = append(out, first)
+			i++
+			continue
 		}
-		out = append(out, item)
+		lm, lok := first.Event.Data.(map[string]any)
+		lt, tok := "", false
+		if lok {
+			lt, tok = lm[field].(string)
+		}
+		if !lok || !tok {
+			out = append(out, first)
+			i++
+			continue
+		}
+		j := i + 1
+		lastCursor := first.Cursor
+		var b strings.Builder
+		for j < len(events) {
+			next := events[j]
+			if !taskEventMapsMergeable(first.Event.Type, field, lastCursor, lm, next) {
+				break
+			}
+			if b.Len() == 0 {
+				b.WriteString(lt)
+			}
+			b.WriteString(next.Event.Data.(map[string]any)[field].(string))
+			lastCursor = next.Cursor
+			j++
+		}
+		if j == i+1 {
+			out = append(out, first)
+		} else {
+			merged := maps.Clone(lm)
+			merged[field] = b.String()
+			out = append(out, apptask.Event{Cursor: lastCursor, Event: novaApp.AgentEvent{Type: first.Event.Type, Data: merged}})
+		}
+		i = j
 	}
 	return out
 }
 
-func mergeTaskEvents(left, right apptask.Event) (apptask.Event, bool) {
-	field := coalescedTaskEventField(left.Event.Type)
-	if field == "" || left.Event.Type != right.Event.Type || right.Cursor < left.Cursor {
-		return apptask.Event{}, false
+func taskEventMapsMergeable(eventType, field string, prevCursor uint64, base map[string]any, next apptask.Event) bool {
+	if eventType != next.Event.Type || next.Cursor < prevCursor {
+		return false
 	}
-	lm, lok := left.Event.Data.(map[string]any)
-	rm, rok := right.Event.Data.(map[string]any)
-	if !lok || !rok || len(lm) != len(rm) {
-		return apptask.Event{}, false
+	rm, rok := next.Event.Data.(map[string]any)
+	if !rok || len(base) != len(rm) {
+		return false
 	}
-	lt, lok := lm[field].(string)
-	rt, rok := rm[field].(string)
-	if !lok || !rok {
-		return apptask.Event{}, false
+	if _, rok := rm[field].(string); !rok {
+		return false
 	}
-	for k, lv := range lm {
+	for k, lv := range base {
 		if k == field {
 			continue
 		}
 		rv, ok := rm[k]
 		if !ok {
-			return apptask.Event{}, false
+			return false
 		}
 		switch l := lv.(type) {
 		case string, bool, int, int64, float64:
 			if rv != lv {
-				return apptask.Event{}, false
+				return false
 			}
 		case []string:
 			if r, ok := rv.([]string); !ok || !slices.Equal(l, r) {
-				return apptask.Event{}, false
+				return false
 			}
 		default:
-			return apptask.Event{}, false
+			return false
 		}
 	}
+	return true
+}
+
+func mergeTaskEvents(left, right apptask.Event) (apptask.Event, bool) {
+	field := coalescedTaskEventField(left.Event.Type)
+	if field == "" {
+		return apptask.Event{}, false
+	}
+	lm, lok := left.Event.Data.(map[string]any)
+	if !lok {
+		return apptask.Event{}, false
+	}
+	lt, lok := lm[field].(string)
+	if !lok || !taskEventMapsMergeable(left.Event.Type, field, left.Cursor, lm, right) {
+		return apptask.Event{}, false
+	}
+	rt := right.Event.Data.(map[string]any)[field].(string)
 	merged := maps.Clone(lm)
 	merged[field] = lt + rt
 	return apptask.Event{Cursor: right.Cursor, Event: novaApp.AgentEvent{Type: left.Event.Type, Data: merged}}, true
@@ -359,15 +405,61 @@ func writeCoalescedTaskEventStream(
 	heartbeatInterval time.Duration, heartbeat func() error,
 ) (apptask.Event, error) {
 	var (
-		pending    *apptask.Event
-		flush      <-chan time.Time
-		ticker     *time.Ticker
-		heartbeatC <-chan time.Time
+		pending      *apptask.Event
+		pendingField string
+		pendingMap   map[string]any
+		pendingBuf   strings.Builder
+		pendingDirty bool
+		flushTimer   *time.Timer
+		flush        <-chan time.Time
+		ticker       *time.Ticker
+		heartbeatC   <-chan time.Time
 	)
 	if heartbeatInterval > 0 && heartbeat != nil {
 		ticker = time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
 		heartbeatC = ticker.C
+	}
+	stopFlushTimer := func() {
+		if flushTimer == nil {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flush = nil
+	}
+	defer stopFlushTimer()
+	startFlushTimer := func() {
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(taskEventCoalesceWindow)
+		} else {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushTimer.Reset(taskEventCoalesceWindow)
+		}
+		flush = flushTimer.C
+	}
+	materializePending := func() apptask.Event {
+		ev := *pending
+		if pendingDirty && pendingMap != nil {
+			merged := maps.Clone(pendingMap)
+			merged[pendingField] = pendingBuf.String()
+			ev.Event.Data = merged
+		}
+		return ev
+	}
+	clearPending := func() {
+		pending, pendingField, pendingMap, pendingDirty = nil, "", nil, false
+		pendingBuf.Reset()
+		stopFlushTimer()
 	}
 	emit := func(item apptask.Event) error {
 		if err := write(item); err != nil {
@@ -387,34 +479,55 @@ func writeCoalescedTaskEventStream(
 		case item, ok := <-events:
 			if !ok {
 				if pending != nil {
-					if err := write(*pending); err != nil {
-						return *pending, err
+					ev := materializePending()
+					clearPending()
+					if err := write(ev); err != nil {
+						return ev, err
 					}
 				}
 				return apptask.Event{}, nil
 			}
 			if pending != nil {
-				if merged, ok := mergeTaskEvents(*pending, item); ok {
-					pending = &merged
+				if pendingMap != nil && taskEventMapsMergeable(pending.Event.Type, pendingField, pending.Cursor, pendingMap, item) {
+					if !pendingDirty {
+						pendingBuf.Reset()
+						pendingBuf.WriteString(pendingMap[pendingField].(string))
+						pendingDirty = true
+					}
+					pendingBuf.WriteString(item.Event.Data.(map[string]any)[pendingField].(string))
+					pending.Cursor = item.Cursor
 					continue
 				}
-				if err := emit(*pending); err != nil {
-					return *pending, err
+				ev := materializePending()
+				clearPending()
+				if err := emit(ev); err != nil {
+					return ev, err
 				}
-				pending, flush = nil, nil
 			}
-			if coalescedTaskEventField(item.Event.Type) == "" {
+			field := coalescedTaskEventField(item.Event.Type)
+			if field == "" {
 				if err := emit(item); err != nil {
 					return item, err
 				}
 				continue
 			}
-			pending, flush = &item, time.After(taskEventCoalesceWindow)
-		case <-flush:
-			if err := emit(*pending); err != nil {
-				return *pending, err
+			if m, ok := item.Event.Data.(map[string]any); ok {
+				if _, ok := m[field].(string); ok {
+					cp := item
+					pending, pendingField, pendingMap, pendingDirty = &cp, field, m, false
+					startFlushTimer()
+					continue
+				}
 			}
-			pending, flush = nil, nil
+			if err := emit(item); err != nil {
+				return item, err
+			}
+		case <-flush:
+			ev := materializePending()
+			clearPending()
+			if err := emit(ev); err != nil {
+				return ev, err
+			}
 		case <-hb:
 			if err := heartbeat(); err != nil {
 				return apptask.Event{}, err

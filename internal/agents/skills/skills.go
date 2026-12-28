@@ -343,6 +343,8 @@ func (b *Backend) ReadReference(ctx context.Context, rawURI string, offset, limi
 	return ReferenceRead{canonical, content, offset, limit, len(lines)}, nil
 }
 
+var migratedSkillWorkspaces sync.Map
+
 func NewDirectories(builtinDir, novaDir, workspace string) []Directory {
 	dirs, settingsRoot := make([]Directory, 0, 4), ""
 	add := func(scope Scope, raw, sr string, writable bool) {
@@ -361,8 +363,13 @@ func NewDirectories(builtinDir, novaDir, workspace string) []Directory {
 		add(ScopeUser, settingsRoot, settingsRoot, true)
 	}
 	if workspace != "" {
-		if err := migrateWorkspaceSkills(workspace); err != nil {
-			slog.ErrorContext(context.Background(), fmt.Sprintf("[skills] migrate legacy workspace Skills failed workspace=%s err=%v", workspace, err))
+		normWS := normalizePath(workspace)
+		if _, done := migratedSkillWorkspaces.Load(normWS); !done {
+			if err := migrateWorkspaceSkills(workspace); err != nil {
+				slog.ErrorContext(context.Background(), fmt.Sprintf("[skills] migrate legacy workspace Skills failed workspace=%s err=%v", workspace, err))
+			} else if normWS != "" {
+				migratedSkillWorkspaces.Store(normWS, struct{}{})
+			}
 		}
 		p := normalizePath(filepath.Join(workspace, "skills"))
 		add(ScopeWorkspace, p, p, true)

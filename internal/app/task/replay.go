@@ -30,11 +30,11 @@ var (
 )
 
 type checkpointEntry struct {
-	event                                           agentrun.Event
-	data                                            map[string]any
-	textField, mergeKey, toolKey, replaceKey, segID string
-	textBuf                                         *strings.Builder
-	size                                            int
+	event                                 agentrun.Event
+	data                                  map[string]any
+	textField, toolKey, replaceKey, segID string
+	textBuf                               *strings.Builder
+	size                                  int
 }
 
 func (e *checkpointEntry) materialize() agentrun.Event {
@@ -193,7 +193,7 @@ func (t *Task) mergeDisplayCheckpointTextLocked(ev agentrun.Event, field string)
 		return false
 	}
 	delta, ok := next[field].(string)
-	if !ok || taskDisplayMergeKey(next, field) != last.mergeKey {
+	if !ok || !taskDisplayMetadataEqual(last.data, next, field) {
 		return false
 	}
 	t.appendCheckpointDeltaLocked(last, delta)
@@ -228,30 +228,27 @@ func buildCheckpointEntry(ev agentrun.Event) checkpointEntry {
 		return entry
 	}
 	entry.data, entry.event.Data = data, data
-	initText := func(field, initial string, withMergeKey bool) {
+	initText := func(field, initial string) {
 		var b strings.Builder
 		b.WriteString(initial)
 		entry.textField, entry.textBuf = field, &b
-		if withMergeKey {
-			entry.mergeKey = taskDisplayMergeKey(data, field)
-		}
 		delete(data, field)
 	}
 	switch ev.Type {
 	case "chunk", "thinking":
 		entry.segID, _ = data["display_segment_id"].(string)
 		if content, ok := data["content"].(string); ok {
-			initText("content", content, true)
+			initText("content", content)
 		}
 	case "tool_args_delta":
 		if delta, ok := data["delta"].(string); ok {
-			initText("delta", delta, true)
+			initText("delta", delta)
 		}
 	case "tool_call":
 		entry.segID, _ = data["id"].(string)
 		entry.toolKey = taskDisplayToolKey(data)
 		args, _ := data["args"].(string)
-		initText("args", args, false)
+		initText("args", args)
 	default:
 		entry.replaceKey = taskDisplayReplacementKey(ev.Type, data)
 	}
@@ -315,14 +312,54 @@ func taskDisplayDataMap(value any, clone bool) (map[string]any, bool) {
 	return out, err == nil && json.Unmarshal(raw, &out) == nil
 }
 
-func taskDisplayMergeKey(data map[string]any, skipField string) string {
-	var b strings.Builder
-	for _, k := range slices.Sorted(maps.Keys(data)) {
-		if k != skipField {
-			fmt.Fprintf(&b, "%s=%v\x1f", k, data[k])
+// taskDisplayMetadataEqual checks whether next (ignoring skipField) carries
+// identical metadata to base (which already excludes skipField) without sorting
+// keys or formatting strings on every streamed token.
+func taskDisplayMetadataEqual(base, next map[string]any, skipField string) bool {
+	nextCount := len(next)
+	if _, hasSkip := next[skipField]; hasSkip {
+		nextCount--
+	}
+	if len(base) != nextCount {
+		return false
+	}
+	for k, bv := range base {
+		nv, ok := next[k]
+		if !ok {
+			return false
+		}
+		if !displayValueEqual(bv, nv) {
+			return false
 		}
 	}
-	return b.String()
+	return true
+}
+
+func displayValueEqual(a, b any) bool {
+	switch av := a.(type) {
+	case nil:
+		return b == nil
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && av == bv
+	case []string:
+		bv, ok := b.([]string)
+		return ok && slices.Equal(av, bv)
+	default:
+		return fmt.Sprint(a) == fmt.Sprint(b)
+	}
 }
 
 func taskDisplayToolKey(data map[string]any) string {

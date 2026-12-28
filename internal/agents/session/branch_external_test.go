@@ -246,6 +246,7 @@ func TestStoreBranchWindowClearLegacyAndRollback(t *testing.T) {
 	appendMeta(t, src, uMsg("Post Q"), "u-post", "")
 	appendMeta(t, src, aMsg("Post A"), "a-post", "")
 	mustOK(t, store.Close())
+	store = newTestStore(t, filepath.Join(stateRoot, "sessions"))
 
 	mEarly, mPost := branchMsgs(t, store, src.ID, "a-early"), branchMsgs(t, store, src.ID, "a-post")
 	check(t, len(mEarly) == 2 && mEarly[1].Content == "Early A" && len(mPost) == 2 && mPost[0].Content == "Post Q", "window/clear branch mismatch")

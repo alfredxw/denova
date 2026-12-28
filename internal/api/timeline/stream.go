@@ -185,7 +185,7 @@ var (
 )
 
 func (e *StreamEncoder) collectEvent(ev appsvc.AgentEvent) {
-	data := toMap(ev.Data)
+	data := asMapReadOnly(ev.Data)
 	meta, src := itemMetadataFromData(data), contentSourceKey(data)
 
 	switch ev.Type {
@@ -288,10 +288,12 @@ func (e *StreamEncoder) collectEvent(ev appsvc.AgentEvent) {
 		e.emit(EventItemUpsert, Item{ID: id, Kind: KindTokenUsage, Text: readString(data, "content"), Data: data, Metadata: meta})
 	case "execution_summary":
 		runID := firstNonEmpty(readString(data, "run_id"), readString(data, "operation_id"))
+		payload := data
 		if runID != "" && e.runStarted[runID] != "" && readString(data, "run_started_at") == "" {
-			data["run_started_at"] = e.runStarted[runID]
+			payload = maps.Clone(data)
+			payload["run_started_at"] = e.runStarted[runID]
 		}
-		e.emit(EventItemUpsert, Item{ID: executionSummaryItemID(runID, eventID(data, "execution-summary")), Kind: KindExecutionSummary, Data: data, Metadata: meta})
+		e.emit(EventItemUpsert, Item{ID: executionSummaryItemID(runID, eventID(payload, "execution-summary")), Kind: KindExecutionSummary, Data: payload, Metadata: meta})
 	case "agent_cycle_started":
 		e.emitTurnEvent("cycle_started", data)
 		if runID, startedAt := readString(data, "run_id"), readString(data, "run_started_at"); runID != "" && startedAt != "" {
@@ -509,46 +511,11 @@ func eventID(data map[string]any, fallback string) string {
 }
 
 func itemMetadataFromData(data map[string]any) *ItemMetadata {
-	if len(data) == 0 {
-		return nil
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return nil
-	}
-	var meta ItemMetadata
-	_ = json.Unmarshal(raw, &meta)
-	if data["turn_versions"] != nil {
-		meta.TurnVersions = data["turn_versions"]
-	}
-	if meta.ToolPresentation != nil {
-		if norm, err := meta.ToolPresentation.Normalize(); err == nil {
-			meta.ToolPresentation = &norm
-		} else {
-			meta.ToolPresentation = nil
-		}
-	}
-	if meta.isEmpty() {
-		return nil
-	}
-	return &meta
+	return itemMetadataFromDataDirect(data)
 }
 
 func mergeItemMetadata(base, next *ItemMetadata) *ItemMetadata {
-	if base == nil {
-		return cloneItemMetadata(next)
-	}
-	if next == nil {
-		return base
-	}
-	merged := cloneItemMetadata(base)
-	if raw, err := json.Marshal(next); err == nil {
-		_ = json.Unmarshal(raw, merged)
-	}
-	if next.TurnVersions != nil {
-		merged.TurnVersions = next.TurnVersions
-	}
-	return merged
+	return mergeItemMetadataDirect(base, next)
 }
 
 func readString(data map[string]any, key string) string {

@@ -147,7 +147,8 @@ func responseUsage(usage sdk.CompletionUsage) *agentschema.TokenUsage {
 }
 
 func rawReasoningContent(raw, field string) string {
-	if raw == "" || strings.TrimSpace(field) == "" {
+	field = strings.TrimSpace(field)
+	if raw == "" || field == "" || !strings.Contains(raw, `"`+field+`"`) {
 		return ""
 	}
 	var fields map[string]json.RawMessage

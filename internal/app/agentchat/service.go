@@ -510,6 +510,7 @@ func (s *Service) releaseActiveRun(active *run) {
 	s.mu.Unlock()
 	if evicted != nil {
 		s.dropProjectSessionStore(evictedID, evicted.store)
+		evicted.close()
 	}
 	if onSettled != nil {
 		onSettled()

@@ -374,10 +374,11 @@ func (p *PublicEventProjector) upsertToolInput(meta agentEventMetadata, callID, 
 	if desc != nil {
 		in.descriptor, in.presentation = desc, cmp.Or(normalizePresentation(desc), in.presentation)
 	}
-	if appendDelta || (in.arguments.Len() == 0 && args != "") {
+	prevLen := in.arguments.Len()
+	if appendDelta || (prevLen == 0 && args != "") {
 		in.arguments.WriteString(args)
 	}
-	if !in.targetEmitted {
+	if !in.targetEmitted && (!appendDelta || prevLen < toolresult.MaxPartialTargetScanBytes || strings.HasSuffix(strings.TrimSpace(args), "}")) {
 		if target := toolresult.TargetFromArguments(cmp.Or(in.arguments.String(), args)); target != "" {
 			in.targetEmitted = true
 			p.emitMeta("tool_target", meta, map[string]any{"id": callID, "provider_call_id": in.providerCallID, "name": in.name, "index": in.index, "target": target})
