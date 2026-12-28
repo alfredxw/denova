@@ -56,8 +56,13 @@ func (s *Store) SelectStory(storyID string) error {
 	if index.CurrentStoryID == storyID {
 		return nil
 	}
-	if prev := strings.TrimSpace(index.CurrentStoryID); prev != "" {
-		s.evictStoryJournalBestEffortLocked(prev, "story switch")
+	// Retain a small pool of recently used story journals so A/B story switches
+	// do not trigger synchronous index fsyncs and immediate reopens.
+	const maxRetainedStoryJournals = 4
+	if len(s.storyJournals) >= maxRetainedStoryJournals {
+		if prev := strings.TrimSpace(index.CurrentStoryID); prev != "" && prev != storyID {
+			s.evictStoryJournalBestEffortLocked(prev, "story switch")
+		}
 	}
 	index.CurrentStoryID = storyID
 	return s.writeIndexLocked(index)
@@ -107,6 +112,7 @@ func (s *Store) CreateStory(req CreateStoryRequest) (StorySummary, error) {
 		Opening: normalizeStoryOpeningConfig(req.Opening), ImageSettings: normalizeStoryImageSettings(req.ImageSettings),
 		CheckSettings: normalizeStoryCheckSettings(req.CheckSettings), SpeechSettings: normalizeStorySpeechSettings(req.SpeechSettings),
 		PresentationSettings: presSettings, StateSchemaPolicy: cloneStoryStateSchemaPolicy(policy), CreatedAt: now, UpdatedAt: now, Branches: 1,
+		ExtensionOwners: &[]string{},
 	}
 	if err := validateStoryChoiceCount(story.ChoiceCount); err != nil {
 		return StorySummary{}, err

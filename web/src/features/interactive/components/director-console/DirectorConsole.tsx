@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import loadable from '@loadable/component'
 import { Activity, ArrowRight, ChevronDown, Clapperboard, GitBranch, LayoutDashboard, Loader2, LoaderCircle, Map as MapIcon, Pencil, Save, SlidersHorizontal, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -50,7 +50,7 @@ export interface DirectorConsoleProps {
   onSwitchBranch: (branchId: string) => void | Promise<void>; onOpenBranchTimeline: () => void
 }
 
-export function DirectorConsole({
+export const DirectorConsole = memo(function DirectorConsole({
   projectId, storyId, story, loreItems, planningTemplates = [], tellers = [], imagePresets = [],
   onPlanningTemplateChange, onStoryUpdate, onOpenPresets, branchId, branches, snapshot,
   branchPlanEditingDisabled = false, onPresentationChange, onBranchPlanUpdate, stateError,
@@ -71,7 +71,7 @@ export function DirectorConsole({
 
   return (
     <aside className="director-console flex h-full min-h-0 flex-col border-l border-[var(--nova-border)] bg-[var(--director-canvas)] text-[var(--nova-text)]">
-      <header className="shrink-0 border-b border-[var(--nova-border)] bg-[color-mix(in_srgb,var(--director-canvas)_92%,transparent)] px-4 py-3.5 lg:pr-12 backdrop-blur-xl">
+      <header className="shrink-0 border-b border-[var(--nova-border)] bg-[var(--director-canvas)] px-4 py-3.5 lg:pr-12">
         <div className="flex min-w-0 items-center gap-3">
           <div data-testid="director-panel-icon" className="relative flex size-9 shrink-0 items-center justify-center rounded-[11px] border border-[var(--nova-border)] bg-[var(--director-panel)] text-[var(--director-brass)]" aria-label={t('directorPanel.consoleTitle')}>
             <Clapperboard className="size-4" />
@@ -117,7 +117,7 @@ export function DirectorConsole({
       </div>
     </aside>
   )
-}
+})
 
 export function OverviewView({ projectId, loreItems, protagonist, snapshot, stateError, plan, planningEnabled, branchPlanEditingDisabled = false, onBranchPlanUpdate }: {
   projectId?: string; loreItems?: LoreItem[]; protagonist?: StoryProtagonist; snapshot: Snapshot | null; stateError?: string
@@ -253,6 +253,15 @@ export function BranchPreview({ branches, currentBranchId, snapshot, onSwitchBra
   }, [branches, currentBranchId, snapshot])
 
   const graphNodes = snapshot?.graph?.nodes || []
+  const { nodeCountByBranch, nodeById } = useMemo(() => {
+    const counts = new Map<string, number>()
+    const byId = new Map<string, (typeof graphNodes)[number]>()
+    for (const node of graphNodes) {
+      counts.set(node.branch_id, (counts.get(node.branch_id) ?? 0) + 1)
+      byId.set(node.id, node)
+    }
+    return { nodeCountByBranch: counts, nodeById: byId }
+  }, [graphNodes])
   const labels = { main: t('branchTimeline.mainBranch'), unknown: t('branchTimeline.unknownBranch') }
   const switchBranch = async (branch: BranchSummary) => {
     if (branch.id === currentBranchId || switchingBranchId) return
@@ -276,9 +285,9 @@ export function BranchPreview({ branches, currentBranchId, snapshot, onSwitchBra
           <div className="mt-4 space-y-2">
             {resolvedBranches.map((branch, index) => {
               const current = branch.id === currentBranchId, name = branchDisplayName(branch, labels)
-              const nodeCount = graphNodes.filter((n) => n.branch_id === branch.id).length || (snapshot?.branch_id === branch.id ? snapshot.turn_count ?? snapshot.turns.length : 0)
-              const origin = graphNodes.find((n) => n.id === (branch.from_event || branch.from))
-              const head = graphNodes.find((n) => n.id === branch.head)
+              const nodeCount = nodeCountByBranch.get(branch.id) || (snapshot?.branch_id === branch.id ? snapshot.turn_count ?? snapshot.turns.length : 0)
+              const origin = nodeById.get(branch.from_event || branch.from || '')
+              const head = nodeById.get(branch.head)
               const terminal = head?.terminal === true || (current && snapshot?.current_turn?.terminal_outcome?.terminal === true)
               const empty = branch.id !== 'main' && Boolean(branch.from_event) && branch.head === branch.from_event
               return (

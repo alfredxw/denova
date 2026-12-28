@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -461,6 +462,9 @@ func (h Stories) Instances(ctx context.Context) ([]platform.Instance, error) {
 			}
 			out := []platform.Instance{}
 			for _, story := range index.Stories {
+				if story.ExtensionOwners != nil && !slices.Contains(*story.ExtensionOwners, platformStoryBindingOwner) {
+					continue
+				}
 				addrs, err := store.ExtensionRecordAddresses(story.ID, platformStoryBindingOwner)
 				if err != nil {
 					return nil, err

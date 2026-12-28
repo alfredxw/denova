@@ -154,6 +154,7 @@ type Journal struct {
 	mu                  sync.Mutex
 	head                Head
 	journalSize         int64
+	lastStat            os.FileInfo
 	validOffset         int64
 	needsNewline        bool
 	tornTail            []byte
@@ -252,6 +253,7 @@ func (journal *Journal) loadLocked(ctx context.Context) error {
 		return fmt.Errorf("conversation journal is not a regular file: %s", journal.path)
 	}
 	journal.journalSize = info.Size()
+	journal.lastStat = info
 
 	if loaded, indexErr := journal.restoreIndexLocked(); loaded {
 		journal.stats.IndexLoaded = true
@@ -486,6 +488,11 @@ func (journal *Journal) append(ctx context.Context, guard Guard, upgrade string,
 		return Commit{}, errors.Join(ErrCommitUnknown, fmt.Errorf("conversation transaction committed but projection failed: %w", err))
 	}
 	journal.journalSize = nextOffset
+	if info, statErr := os.Stat(journal.path); statErr == nil && info.Size() == nextOffset {
+		journal.lastStat = info
+	} else {
+		journal.lastStat = nil
+	}
 	journal.dirtyTransactions++
 	if journal.dirtyTransactions >= journal.options.FlushEvery {
 		if err := journal.persistIndexLocked(); err != nil {
@@ -514,16 +521,25 @@ func (journal *Journal) refreshLocked(ctx context.Context, repair bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	info, err := os.Stat(journal.path)
+	if err != nil {
+		return err
+	}
+	if journal.lastStat != nil &&
+		journal.initialRecordSHA256 != "" &&
+		len(journal.tornTail) == 0 &&
+		journal.validOffset == journal.journalSize &&
+		info.Size() == journal.journalSize &&
+		os.SameFile(journal.lastStat, info) &&
+		info.ModTime().Equal(journal.lastStat.ModTime()) {
+		return nil
+	}
 	initialSHA, err := firstRecordSHA256(journal.path)
 	if err != nil {
 		return err
 	}
 	if journal.initialRecordSHA256 != "" && initialSHA != journal.initialRecordSHA256 {
 		return fmt.Errorf("conversation journal incarnation changed: %s", journal.path)
-	}
-	info, err := os.Stat(journal.path)
-	if err != nil {
-		return err
 	}
 	if info.Size() < journal.validOffset {
 		return fmt.Errorf("conversation journal shrank: indexed=%d actual=%d", journal.validOffset, info.Size())
@@ -541,9 +557,18 @@ func (journal *Journal) refreshLocked(ctx context.Context, repair bool) error {
 		}
 	}
 	if info.Size() == journal.journalSize && journal.validOffset == journal.journalSize {
+		journal.lastStat = info
 		return nil
 	}
-	return journal.scanLocked(ctx, journal.validOffset)
+	if err := journal.scanLocked(ctx, journal.validOffset); err != nil {
+		return err
+	}
+	if postInfo, statErr := os.Stat(journal.path); statErr == nil && postInfo.Size() == journal.journalSize {
+		journal.lastStat = postInfo
+	} else {
+		journal.lastStat = nil
+	}
+	return nil
 }
 
 func (journal *Journal) RepairTail(ctx context.Context) error {

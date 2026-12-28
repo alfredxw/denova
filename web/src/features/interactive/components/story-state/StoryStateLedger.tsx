@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import { animate, motion, useMotionValue, useReducedMotionConfig } from 'motion/react'
 import { AlignLeft, AlertCircle, Archive, ArrowUpRight, BookUser, Check, ChevronDown, ChevronUp, CircleCheck, Gauge, Globe2, LayoutDashboard, Loader2, Package, SlidersHorizontal, Sparkle, Sparkles, Tag } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -292,7 +292,7 @@ export function StateDetailsDialog({ projectId, loreItems = [], protagonist, sna
   )
 }
 
-export function StoryStateLedger({ snapshot, animateEntrance = false, displayPreference, onDisplayPreferenceChange, detailsAction, actorLore }: {
+export const StoryStateLedger = memo(function StoryStateLedger({ snapshot, animateEntrance = false, displayPreference, onDisplayPreferenceChange, detailsAction, actorLore }: {
   snapshot: Snapshot | null; animateEntrance?: boolean; displayPreference: StoryStateDisplayPreference
   onDisplayPreferenceChange: (value: StoryStateDisplayPreference) => void; detailsAction?: ReactNode; actorLore?: ActorLoreContext
 }) {
@@ -379,7 +379,7 @@ export function StoryStateLedger({ snapshot, animateEntrance = false, displayPre
       </Collapsible>
     </ActorReferenceProvider>
   )
-}
+})
 
 export function StoryStateDetails({ snapshot, actorLore }: { snapshot: Snapshot | null; actorLore?: ActorLoreContext }) {
   const { t } = useTranslation()
@@ -559,10 +559,30 @@ function StateReveal({ open, children, className }: { open: boolean; children: R
   )
 }
 
+const characterLoreIndexCache = new WeakMap<readonly LoreItem[], { byId: Map<string, LoreItem>; byName: Map<string, LoreItem> }>()
+
+function characterLoreIndex(items: readonly LoreItem[]) {
+  let index = characterLoreIndexCache.get(items)
+  if (!index) {
+    const byId = new Map<string, LoreItem>()
+    const byName = new Map<string, LoreItem>()
+    for (const item of items) {
+      if (item.type !== 'character') continue
+      byId.set(item.id, item)
+      const normalized = item.name.trim().toLowerCase()
+      if (normalized && !byName.has(normalized)) byName.set(normalized, item)
+    }
+    index = { byId, byName }
+    characterLoreIndexCache.set(items, index)
+  }
+  return index
+}
+
 function ActorLorePreview({ actorId, name, context, variant = 'details' }: { actorId: string; name: string; context: ActorLoreContext; variant?: 'details' | 'cover' }) {
   const { t } = useTranslation()
   const id = actorId === 'protagonist' && context.protagonist?.mode === 'lore' ? context.protagonist.source_lore_item_id : undefined
-  const item = context.items.find((e) => e.type === 'character' && (id ? e.id === id : e.name.trim().toLowerCase() === name.trim().toLowerCase()))
+  const index = characterLoreIndex(context.items)
+  const item = id ? index.byId.get(id) : index.byName.get(name.trim().toLowerCase())
   if (!item) return null
   const image = loreImageURL(context.projectId, item)
   const cover = image ? (

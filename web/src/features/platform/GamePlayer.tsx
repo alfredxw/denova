@@ -146,7 +146,7 @@ export function GamePlayer({
     const sync = () => {
       stop()
       if (document.visibilityState === 'hidden') return
-      timer = window.setInterval(poll, 3000)
+      timer = window.setInterval(poll, 15_000)
     }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') { poll(); sync() }

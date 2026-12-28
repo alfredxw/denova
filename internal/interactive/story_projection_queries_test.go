@@ -66,6 +66,51 @@ func TestHistoryPagingAndDisplayExecutionDetails(t *testing.T) {
 	}
 }
 
+func TestDisplaySnapshotAvoidsSingleCursorRescanStorm(t *testing.T) {
+	store := newTestStore(t)
+	story := createTestStory(t, store, CreateStoryRequest{Title: "Branched Display Perf"})
+	rootTurn := ok(store.AppendTurn(story.ID, AppendTurnRequest{BranchID: "main", User: "u0", Narrative: "root"}))(t)
+	branch := ok(store.CreateBranch(story.ID, CreateBranchRequest{ParentEventID: rootTurn.ID, Title: "Side"}))(t)
+	// Advance main ahead so the fork point is distant from branch turns.
+	for i := 1; i <= 35; i++ {
+		ok(store.AppendTurn(story.ID, AppendTurnRequest{BranchID: "main", User: fmt.Sprintf("m%d", i), Narrative: strings.Repeat("main ", 20)}))(t)
+	}
+	for i := 1; i <= storyDisplayPageTurns; i++ {
+		ok(store.AppendTurn(story.ID, AppendTurnRequest{BranchID: branch.ID, User: fmt.Sprintf("b%d", i), Narrative: fmt.Sprintf("side %d", i)}))(t)
+	}
+
+	fi := ok(os.Stat(store.storyPath(story.ID)))(t)
+	snap := ok(store.DisplaySnapshot(story.ID, branch.ID))(t)
+	stats := store.LastStoryJournalReplayStats(story.ID)
+	if len(snap.Turns) != storyDisplayPageTurns || !snap.HasEarlierTurns {
+		t.Fatalf("branch display turns=%d has_earlier=%v", len(snap.Turns), snap.HasEarlierTurns)
+	}
+	// With batched version-boundary scanning, bytes read stays near a single pass over the gap
+	// rather than O(gap * SparseEvery) repeated rescans.
+	if stats.BytesRead > fi.Size()*2 {
+		t.Fatalf("branched DisplaySnapshot rescanned excessively: bytes_read=%d file_size=%d", stats.BytesRead, fi.Size())
+	}
+
+	// Also verify earliest 10-turn page where nextTargetID == "" avoids single-cursor stepping.
+	story2 := createTestStory(t, store, CreateStoryRequest{Title: "Exact Page Size"})
+	for i := 1; i <= 12; i++ {
+		rewound := ok(store.AppendTurn(story2.ID, AppendTurnRequest{BranchID: "main", User: fmt.Sprintf("retry-%d", i), Narrative: strings.Repeat("draft ", 12)}))(t)
+		must(t, store.RewindToTurnParent(story2.ID, RewindTurnRequest{BranchID: "main", TurnID: rewound.ID}))
+	}
+	for i := 1; i <= storyDisplayPageTurns; i++ {
+		ok(store.AppendTurn(story2.ID, AppendTurnRequest{BranchID: "main", User: fmt.Sprintf("t%d", i), Narrative: fmt.Sprintf("n%d", i)}))(t)
+	}
+	fi2 := ok(os.Stat(store.storyPath(story2.ID)))(t)
+	snap2 := ok(store.DisplaySnapshot(story2.ID, "main"))(t)
+	stats2 := store.LastStoryJournalReplayStats(story2.ID)
+	if len(snap2.Turns) != storyDisplayPageTurns || snap2.HasEarlierTurns {
+		t.Fatalf("exact page turns=%d has_earlier=%v", len(snap2.Turns), snap2.HasEarlierTurns)
+	}
+	if stats2.BytesRead > fi2.Size()*2 {
+		t.Fatalf("earliest page DisplaySnapshot rescanned excessively: bytes_read=%d file_size=%d", stats2.BytesRead, fi2.Size())
+	}
+}
+
 func TestReadSceneAtTurnAncestryRevisionsAndCancellation(t *testing.T) {
 	workspace := t.TempDir()
 	store := NewStore(workspace)

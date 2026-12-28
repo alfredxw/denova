@@ -690,7 +690,7 @@ func (s *Store) AppendModelContextBatch(storyID string, intent ModelContextBatch
 			}
 			newEvents = append(newEvents, TurnDraftEvent{storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeTurnDraft, newID("draft"), branch.Head, canonical.BranchID, now), Draft: draft})
 		}
-		if err := s.commitWithCheckpointLocked(storyID, meta, intent.Checkpoint, ev.ID, true, append(newEvents, contEvents...)...); err != nil {
+		if err := s.commitWithCheckpointLocked(storyID, meta, intent.Checkpoint, ev.ID, false, append(newEvents, contEvents...)...); err != nil {
 			return err
 		}
 		receipt = ModelContextBatchReceipt{Identity: canonical.Identity, Revision: ev.ID, Event: ev}
@@ -1250,19 +1250,19 @@ func (s *Store) PendingTurnInterruption(storyID, branchID string) (*TurnInterrup
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	storyID, branchID = strings.TrimSpace(storyID), strings.TrimSpace(branchID)
-	_, snap, err := s.storySnapshotForViewLocked(storyID, branchID, defaultStoryHistoryPageTurns, storyHistoryModel)
+	h, err := s.refreshStoryJournalLocked(storyID, true)
 	if err != nil {
 		return nil, err
 	}
-	h := s.storyJournals[storyID]
-	if h == nil {
-		return nil, nil
+	resolvedBranchID, _, err := resolveBranch(h.projection.Meta, branchID)
+	if err != nil {
+		return nil, err
 	}
-	b := h.projection.Branches[snap.BranchID]
+	b := h.projection.Branches[resolvedBranchID]
 	if b == nil || b.PendingInterruption == nil {
 		return nil, nil
 	}
-	if slices.ContainsFunc(snap.PendingPlayerInputs, func(in PlayerInputAcceptedEvent) bool { return in.ID == b.PendingInterruption.PlayerInputID }) {
+	if slices.Contains(b.PendingPlayerInputIDs, b.PendingInterruption.PlayerInputID) {
 		res := *b.PendingInterruption
 		return &res, nil
 	}

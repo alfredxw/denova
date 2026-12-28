@@ -206,7 +206,18 @@ export function useStoryStageRuntime({
     }
   }
 
-  const streamConsumer = createStoryStageStreamConsumer({ liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired: recoverAttachedRuntime, onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun })
+  const commitStreamFrame = useCallback((messagesUpdater: ((cur: AgentUIMessage[]) => AgentUIMessage[]) | null, streamEventCursor?: string) => {
+    updateStageRun((cur) => {
+      const nextMessages = messagesUpdater ? messagesUpdater(cur.liveMessages) : cur.liveMessages
+      const nextRuntime = streamEventCursor !== undefined && cur.runtime.streamEventCursor !== streamEventCursor
+        ? { ...cur.runtime, streamEventCursor }
+        : cur.runtime
+      if (nextMessages === cur.liveMessages && nextRuntime === cur.runtime) return cur
+      return { ...cur, liveMessages: nextMessages, runtime: nextRuntime }
+    })
+  }, [updateStageRun])
+
+  const streamConsumer = createStoryStageStreamConsumer({ commitStreamFrame, liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired: recoverAttachedRuntime, onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun })
 
   function prepareLiveRun(message: string, rewindTurnId?: string, attachments: ChatAttachmentDescriptor[] = [], modelOnly = false) {
     setActivity(message || modelOnly ? t('storyStage.activity.thinking') : t('storyStage.activity.recovering'))

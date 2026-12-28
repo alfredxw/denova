@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { Music2, Pause, Play, Volume2, VolumeX } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { CoverImage } from '@/components/cover-image'
@@ -10,7 +10,7 @@ import { projectFileAssetURL } from '@/lib/api-client/project-files'
 import { clampNum, visibleStoryPresentation } from '../../story-helpers'
 import type { PresentationMaterial, StoryPresentationSettings, TurnEvent } from '../../types'
 
-export function StoryStageArtwork({ projectId, turn, previousTurnId, latest, settings, textHidden, scrimOpacity, characterLayout = 'center', characterSize = 0.7 }: {
+export const StoryStageArtwork = memo(function StoryStageArtwork({ projectId, turn, previousTurnId, latest, settings, textHidden, scrimOpacity, characterLayout = 'center', characterSize = 0.7 }: {
   projectId: string; turn?: TurnEvent; previousTurnId?: string; latest: boolean; settings?: StoryPresentationSettings
   textHidden: boolean; characterLayout?: StageCharacterLayout; characterSize?: number; scrimOpacity: number
 }) {
@@ -42,7 +42,7 @@ export function StoryStageArtwork({ projectId, turn, previousTurnId, latest, set
       <div data-testid="story-stage-scrim" className="absolute inset-0 bg-[var(--nova-surface-2)] transition-opacity duration-200 motion-reduce:transition-none" style={{ opacity: textHidden ? 0 : scrimOpacity }} />
     </div>
   )
-}
+})
 
 function StageImage({ projectId, material, layer, fallbackKey }: { projectId: string; material: PresentationMaterial; layer: 'background' | 'character'; fallbackKey: string }) {
   const src = projectFileAssetURL(projectId, material.path)
@@ -61,7 +61,7 @@ function StageImage({ projectId, material, layer, fallbackKey }: { projectId: st
     }
     img.onerror = () => console.warn('[story-presentation] image loading failed', { path: material.path })
     img.src = src
-    return () => { cancelled = true; img.onload = null; img.onerror = null }
+    return () => { cancelled = true; img.onload = null; img.onerror = null; img.src = '' }
   }, [src, material.path])
 
   if (!state.loaded) return null
@@ -74,7 +74,7 @@ function StageImage({ projectId, material, layer, fallbackKey }: { projectId: st
 type PlaybackStatus = 'paused' | 'loading' | 'playing' | 'blocked' | 'error'
 const readAmbientVolume = () => { try { return clampNum(localStorage.getItem('denova:ambient-volume'), 0, 1, 0.25) } catch { return 0.25 } }
 
-export function StoryAmbientPlayback({ projectId, material, turnId, previousTurnId, active }: {
+export const StoryAmbientPlayback = memo(function StoryAmbientPlayback({ projectId, material, turnId, previousTurnId, active }: {
   projectId: string; material?: PresentationMaterial; turnId?: string; previousTurnId?: string; active: boolean
 }) {
   const { t } = useTranslation()
@@ -131,4 +131,4 @@ export function StoryAmbientPlayback({ projectId, material, turnId, previousTurn
       <Slider className="min-w-16 max-w-24 flex-1" aria-label={t('storyStage.ambient.volume')} aria-valuetext={`${Math.round(volume * 100)}%`} value={[volume]} min={0} max={1} step={0.05} onValueChange={([v]) => { setVolume(v); try { localStorage.setItem('denova:ambient-volume', String(v)) } catch { /* ignore */ } }} />
     </div>
   )
-}
+})

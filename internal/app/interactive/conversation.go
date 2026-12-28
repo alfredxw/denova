@@ -19,6 +19,7 @@ import (
 	"denova/internal/book/lore"
 	"denova/internal/i18n"
 	"denova/internal/interactive"
+	interactiveteller "denova/internal/interactive/teller"
 
 	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -62,6 +63,9 @@ type Conversation struct {
 	openingStateSchemaAudit     interactive.ActorStateSchemaBatchAudit
 	requireProtagonistSelection bool
 	draftCommit                 func(context.Context, interactive.TurnDraft, *agentschema.ToolResult) error
+	preloadedStoryCtx           *interactive.StoryContext
+	preloadedTeller             *interactiveteller.Definition
+	preloadedRuntime            *interactive.StoryDirector
 }
 
 var _ novaskills.ExplicitResolver = (*Conversation)(nil)
@@ -100,6 +104,16 @@ func (c *Conversation) WithRegenerateTarget(turnID string) *Conversation {
 }
 func (c *Conversation) WithExecutionParentPinning() *Conversation {
 	return c.withLock(func() { c.pinParentAtExecution = true })
+}
+func (c *Conversation) WithPreloadedCycleContext(storyCtx interactive.StoryContext, tl interactiveteller.Definition, storyRuntime interactive.StoryDirector) *Conversation {
+	return c.withLock(func() {
+		sc := storyCtx
+		tDef := tl
+		rt := storyRuntime
+		c.preloadedStoryCtx = &sc
+		c.preloadedTeller = &tDef
+		c.preloadedRuntime = &rt
+	})
 }
 
 func (c *Conversation) ModelContextBudget() agentcontext.Budget {
@@ -366,24 +380,47 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, _ string, input
 	if err := ctx.Err(); err != nil {
 		return agentcontext.ModelContextResult{}, err
 	}
-	storyCtx, err := c.storyContextForCycle()
-	if err != nil {
-		return agentcontext.ModelContextResult{}, err
+	var storyCtx interactive.StoryContext
+	var preloadedTeller *interactiveteller.Definition
+	var preloadedRuntime *interactive.StoryDirector
+	c.mu.Lock()
+	if c.preloadedStoryCtx != nil {
+		storyCtx = *c.preloadedStoryCtx
+		c.preloadedStoryCtx = nil
+	}
+	preloadedTeller = c.preloadedTeller
+	preloadedRuntime = c.preloadedRuntime
+	pinParent := c.pinParentAtExecution
+	c.mu.Unlock()
+	if storyCtx.Meta.StoryID == "" {
+		var err error
+		storyCtx, err = c.storyContextForCycle()
+		if err != nil {
+			return agentcontext.ModelContextResult{}, err
+		}
 	}
 	branch, ok := storyCtx.Meta.Branches[storyCtx.Snapshot.BranchID]
 	if !ok {
 		return agentcontext.ModelContextResult{}, fmt.Errorf("interactive story branch metadata missing: %s", storyCtx.Snapshot.BranchID)
 	}
-	c.mu.Lock()
-	pinParent := c.pinParentAtExecution
-	c.mu.Unlock()
 	var baseParentID *string
 	if pinParent && c.regenerateTargetSnapshot() == "" {
 		p := strings.TrimSpace(branch.Head)
 		baseParentID = &p
 	}
-	teller := LoadStoryTeller(c.novaDir, storyCtx.Meta)
-	director := storyDirectorForSnapshot(c.StoryRuntimeForMeta(storyCtx.Meta), storyCtx.Meta.ActorStateSchema)
+	var teller interactiveteller.Definition
+	if preloadedTeller != nil {
+		teller = *preloadedTeller
+	} else {
+		teller = LoadStoryTeller(c.novaDir, storyCtx.Meta)
+	}
+	var runtime interactive.StoryDirector
+	if preloadedRuntime != nil {
+		runtime = *preloadedRuntime
+	} else {
+		runtime = c.StoryRuntimeForMeta(storyCtx.Meta)
+	}
+	director := storyDirectorForSnapshot(runtime, storyCtx.Meta.ActorStateSchema)
 	tellerTurnPrompt := teller.PromptForTargets("turn_context")
 	modelHistory, activeCompaction, err := c.modelHistoryForCycle(storyCtx)
 	if err != nil {

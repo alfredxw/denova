@@ -66,7 +66,7 @@ export function InteractiveLayout({
   const storyIndexSeqRef = useRef(0), snapshotSeqRef = useRef(0), selectionQueueRef = useRef(Promise.resolve())
   const lastStableSnapshotRef = useRef<Snapshot | null>(null), appliedNavNonceRef = useRef<number | null>(null)
   const [snapshotLoading, setSnapshotLoading] = useState(false), [snapshotLoadFailed, setSnapshotLoadFailed] = useState(false)
-  const [storyIndexLoading, setStoryIndexLoading] = useState(true), [resourcesLoading, setResourcesLoading] = useState(true)
+  const [storyIndexLoading, setStoryIndexLoading] = useState(true)
   const [loadedWorkspace, setLoadedWorkspace] = useState(workspace), [mobileSnapshotOpen, setMobileSnapshotOpen] = useState(false)
   const [stateDisplayPref, setStateDisplayPref] = useState(readStoryStateDisplayPreference)
   const [bookOpeningPresets, setBookOpeningPresets] = useState<BookOpeningPreset[]>([])
@@ -116,16 +116,15 @@ export function InteractiveLayout({
     storyIndexSeqRef.current += 1; snapshotSeqRef.current += 1
     if (workspace !== undefined) {
       useInteractiveStore.getState().resetWorkspaceState()
-      if (!workspace) { setLoadedWorkspace(workspace); setStoryIndexLoading(false); setResourcesLoading(false); return () => { cancelled = true } }
+      if (!workspace) { setLoadedWorkspace(workspace); setStoryIndexLoading(false); return () => { cancelled = true } }
     }
-    setStoryIndexLoading(true); setResourcesLoading(true)
+    setStoryIndexLoading(true)
     void reloadStories().catch((error) => { if (!cancelled) console.error('[InteractiveLayout.tsx] failed to load the interactive workspace index', { workspace, error }) }).finally(() => { if (!cancelled) { setLoadedWorkspace(workspace); setStoryIndexLoading(false) } })
     void Promise.allSettled([getInteractiveTellers(), getGamePlanningTemplates()]).then(([styles, templates]) => {
       if (cancelled) return
       const s = useInteractiveStore.getState()
       if (styles.status === 'fulfilled') s.setTellers(styles.value); else console.error('[interactive-layout] Failed to load narrative styles', { workspace, error: styles.reason })
       if (templates.status === 'fulfilled') s.setPlanningTemplates(templates.value); else console.error('[interactive-layout] Failed to load planning templates', { workspace, error: templates.reason })
-      setResourcesLoading(false)
     })
     return () => { cancelled = true; storyIndexSeqRef.current += 1; snapshotSeqRef.current += 1 }
   }, [reloadStories, workspace])
@@ -149,9 +148,19 @@ export function InteractiveLayout({
   useEffect(() => {
     const { branch_id: branchID, story_id: storyID, current_turn } = snapshot || {}
     if (!active || !storyID || !branchID || current_turn?.state_status !== 'pending') return
-    let cancelled = false, timer: number | null = null
+    let cancelled = false, timer: number | null = null, attempts = 0
     const clear = () => { if (timer !== null) { window.clearTimeout(timer); timer = null } }
-    const schedule = () => { clear(); if (!cancelled && document.visibilityState === 'visible') timer = window.setTimeout(() => { timer = null; void reloadSnapshot(branchID, storyID, { silent: true, includeBranches: false }).finally(schedule) }, 1000) }
+    const nextDelay = () => Math.min(4000, 1000 + attempts * 500)
+    const schedule = () => {
+      clear()
+      if (!cancelled && document.visibilityState === 'visible') {
+        timer = window.setTimeout(() => {
+          timer = null
+          attempts += 1
+          void reloadSnapshot(branchID, storyID, { silent: true, includeBranches: false }).finally(schedule)
+        }, nextDelay())
+      }
+    }
     const onVis = () => (document.visibilityState === 'visible' ? schedule() : clear())
     schedule(); document.addEventListener('visibilitychange', onVis)
     return () => { cancelled = true; clear(); document.removeEventListener('visibilitychange', onVis) }
@@ -248,7 +257,7 @@ export function InteractiveLayout({
     stories, currentStoryId, onSelect: handleStorySelect, onCreate: () => undefined, onDeleteStories: handleDeleteStories, onRenameStory: handleStoryRename,
   }), [currentStoryId, handleDeleteStories, handleStoryRename, handleStorySelect, stories])
 
-  if (storyIndexLoading || resourcesLoading || loadedWorkspace !== workspace) {
+  if (storyIndexLoading || loadedWorkspace !== workspace) {
     return <LoadingState label={t('interactiveLayout.loading')} className="h-full min-h-0 bg-[var(--nova-bg)]" />
   }
 
@@ -332,7 +341,7 @@ function StoryWorkspace({ story, console: consoleContent, rightPanelVisible, onT
   const [storyHost] = useState(() => createStablePortalHost('flex h-full min-h-0 flex-col'))
   const [consoleHost] = useState(() => createStablePortalHost('flex h-full min-h-0 flex-col'))
   const storySlot = <StablePortalSlot host={storyHost} fallback={story} className="h-full min-h-0 w-full min-w-0 flex-1" />
-  const consoleSlot = <StablePortalSlot host={consoleHost} fallback={consoleContent} className="h-full min-h-0 w-full min-w-0 flex-1" />
+  const consoleSlot = <StablePortalSlot host={consoleHost} fallback={panelOpen || drawerOpen ? consoleContent : null} className="h-full min-h-0 w-full min-w-0 flex-1" />
   const panelLayout = usePersistedPanelLayout({ storageKey: 'nova-interactive-horizontal', panelIds: ['story-stage', 'snapshot'] })
   const toggleLabel = t(panelOpen ? 'storyStage.hideDirectorPanel' : 'storyStage.showDirectorPanel')
 

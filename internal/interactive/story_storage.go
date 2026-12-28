@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -617,7 +618,26 @@ func storySummaryFromProjection(p *storyJournalProjection) StorySummary {
 		Opening: m.Opening, ImageSettings: m.ImageSettings, CheckSettings: m.CheckSettings,
 		StateSchemaPolicy: cloneStoryStateSchemaPolicy(m.StateSchemaPolicy),
 		CreatedAt:         m.CreatedAt, UpdatedAt: m.UpdatedAt, Branches: len(m.Branches), Events: p.EventCount, TurnCount: turnCount,
+		ExtensionOwners: extensionOwnersFromProjection(p.ExtensionRecords),
 	})
+}
+
+func extensionOwnersFromProjection(records map[string]conversationjournal.Cursor) *[]string {
+	owners := []string{}
+	if len(records) > 0 {
+		seen := make(map[string]struct{}, len(records))
+		for key := range records {
+			var parts []string
+			if json.Unmarshal([]byte(key), &parts) == nil && len(parts) == 5 && parts[1] == "main" && parts[2] == "" && parts[0] != "" {
+				if _, ok := seen[parts[0]]; !ok {
+					seen[parts[0]] = struct{}{}
+					owners = append(owners, parts[0])
+				}
+			}
+		}
+		slices.Sort(owners)
+	}
+	return &owners
 }
 
 func (s *Store) rememberStoryReplayStats(storyID string, stats StoryJournalReplayStats) {

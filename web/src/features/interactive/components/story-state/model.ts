@@ -187,6 +187,7 @@ export function buildLedgerGroups(entries: LedgerFieldEntry[], changes: StorySta
   const byKey = new Map<string, LedgerFieldGroup>()
   const byName = new Map(entries.map((e) => [e.field?.name || e.id, e]))
   const capacities = new Set(entries.flatMap((e) => (e.field?.max_field ? [e.field.max_field] : [])))
+  const changeIndex = changes.length ? indexFieldChanges(changes) : null
   for (const entry of entries) {
     if (capacities.has(entry.field?.name || entry.id)) continue
     const capacityEntry = entry.field?.max_field ? byName.get(entry.field.max_field) : undefined
@@ -196,8 +197,8 @@ export function buildLedgerGroups(entries: LedgerFieldEntry[], changes: StorySta
     if (!group) { group = { key: layout.group, custom: layout.customGroup, fields: [] }; byKey.set(layout.group, group); groups.push(group) }
     group.fields.push({
       ...entry, renderer: layout.renderer, capacity: typeof capacity === 'number' ? capacity : undefined,
-      change: mergeFieldChanges(matchFieldChanges(changes, entry), typeof entry.value === 'number')
-        || (capacityEntry ? mergeFieldChanges(matchFieldChanges(changes, capacityEntry), false) : null),
+      change: (changeIndex ? mergeFieldChanges(lookupFieldChanges(changeIndex, entry), typeof entry.value === 'number') : null)
+        || (changeIndex && capacityEntry ? mergeFieldChanges(lookupFieldChanges(changeIndex, capacityEntry), false) : null),
     })
   }
   return groups.sort((a, b) => (a.custom ? 2 : BUILTIN_GROUP_PRIORITY[a.key] ?? 2) - (b.custom ? 2 : BUILTIN_GROUP_PRIORITY[b.key] ?? 2))
@@ -205,11 +206,48 @@ export function buildLedgerGroups(entries: LedgerFieldEntry[], changes: StorySta
 
 export const splitLedgerGroupsForPreview = (groups: LedgerFieldGroup[]) => ({ preview: groups.slice(0, 2), hidden: groups.slice(2) })
 export const actorFieldPaths = (field: ActorStateField) => [field.id, field.path, field.name].filter((v): v is string => typeof v === 'string' && v.trim() !== '')
-export const sameFieldPath = (a: string, b: string) => humanizeStateKey(a.trim()).toLocaleLowerCase() === humanizeStateKey(b.trim()).toLocaleLowerCase()
+const normalizeFieldPath = (value: string) => humanizeStateKey(value.trim()).toLocaleLowerCase()
+export const sameFieldPath = (a: string, b: string) => normalizeFieldPath(a) === normalizeFieldPath(b)
 
-const matchFieldChanges = (changes: StoryStateChange[], entry: LedgerFieldEntry) => {
+interface IndexedFieldChanges {
+  byNormPath: Map<string, StoryStateChange[]>
+  byRawPrefix: Map<string, StoryStateChange[]>
+}
+
+function indexFieldChanges(changes: StoryStateChange[]): IndexedFieldChanges {
+  const byNormPath = new Map<string, StoryStateChange[]>()
+  const byRawPrefix = new Map<string, StoryStateChange[]>()
+  const push = (map: Map<string, StoryStateChange[]>, key: string, change: StoryStateChange) => {
+    const list = map.get(key)
+    if (list) list.push(change)
+    else map.set(key, [change])
+  }
+  for (const change of changes) {
+    push(byNormPath, normalizeFieldPath(change.path), change)
+    let dot = change.path.indexOf('.')
+    while (dot > 0) {
+      push(byRawPrefix, change.path.slice(0, dot), change)
+      dot = change.path.indexOf('.', dot + 1)
+    }
+  }
+  return { byNormPath, byRawPrefix }
+}
+
+function lookupFieldChanges(index: IndexedFieldChanges, entry: LedgerFieldEntry): StoryStateChange[] {
   const candidates = entry.field ? actorFieldPaths(entry.field) : [entry.id]
-  return changes.filter((c) => candidates.some((p) => sameFieldPath(c.path, p) || c.path.startsWith(`${p}.`)))
+  let matched: StoryStateChange[] | null = null
+  let seen: Set<StoryStateChange> | null = null
+  const addAll = (list?: StoryStateChange[]) => {
+    if (!list) return
+    if (!matched) { matched = list.slice(); return }
+    if (!seen) seen = new Set(matched)
+    for (const item of list) if (!seen.has(item)) { seen.add(item); matched.push(item) }
+  }
+  for (const p of candidates) {
+    addAll(index.byNormPath.get(normalizeFieldPath(p)))
+    addAll(index.byRawPrefix.get(p))
+  }
+  return matched ?? []
 }
 
 export function changeFieldLabel(change: StoryStateChange, actors: ActorStateEntry[], schema?: ActorStateSchemaSnapshot): string {

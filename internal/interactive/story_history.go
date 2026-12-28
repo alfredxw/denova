@@ -1010,10 +1010,19 @@ func (s *Store) readStoryHistoryForViewLocked(storyID, branchID, beforeCursor st
 			}
 		}
 		if view == storyHistoryDisplay && turnsFound >= limit {
-			if _, found := byID[nextTargetID]; found {
+			if nextTargetID == "" {
+				if after == 0 {
+					versionBoundaryFound = true
+				} else {
+					scanSize = min(storyHistoryScanTransactions, int(after))
+				}
+			} else if _, found := byID[nextTargetID]; found {
 				versionBoundaryFound = true
+			} else if node, ok := handle.projection.ModelNodes[nextTargetID]; ok && node.Cursor > 0 && node.Cursor <= after {
+				scanSize = min(storyHistoryScanTransactions, int(after-node.Cursor+1))
+			} else {
+				scanSize = min(storyHistoryScanTransactions, max(1, limit))
 			}
-			scanSize = 1
 		}
 		through = after
 	}
@@ -1122,7 +1131,8 @@ func storyHistoryProjectionRecords(pathNewestFirst, candidates []locatedStoryRec
 		include := false
 		switch rec.Envelope.Type {
 		case StoryEventTypeTurn:
-			include = rec.Envelope.BranchID != branchID || versionKeys[turnVersionKey(branchID, parentIDFromRaw(rec.Raw))]
+			parentID := parentIDFromRaw(rec.Raw)
+			include = versionKeys[turnVersionKey(rec.Envelope.BranchID, parentID)] || (rec.Envelope.BranchID != branchID && pathIDs[parentID])
 		case StoryEventTypeTurnPresentationRevised, StoryEventTypeTurnBackgroundRevised, StoryEventTypeTurnNarrativeRevised, StoryEventTypeTurnDisplayAppended, StoryEventTypeTurnStateRevised:
 			include = pathIDs[storyRevisionTurnID(rec)]
 		case StoryEventTypeHotChoices:

@@ -69,8 +69,9 @@ export type LiveTurnIdentity = ReturnType<typeof useLiveTurnIdentity>
 
 /** Projects the unified Timeline SSE stream into Game StoryStage display state. */
 export function createStoryStageStreamConsumer({
-  liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired, onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun,
+  commitStreamFrame, liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired, onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun,
 }: {
+  commitStreamFrame?: (messagesUpdater: ((cur: AgentTimelineItem[]) => AgentTimelineItem[]) | null, streamEventCursor?: string) => void
   liveTurn: LiveTurnIdentity; liveTurnNavigationAnchorId: string
   onRuntimeRecoveryRequired: () => Promise<{ handoffTaskId?: string } | void>
   onTurnPersisted: (event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => Snapshot | void
@@ -116,7 +117,7 @@ export function createStoryStageStreamConsumer({
       if (drainTimerId !== null) { clearTimeout(drainTimerId); drainTimerId = null }
     }
 
-    // Drain accumulated deltas and replay cursor once per visual frame.
+    // Drain accumulated deltas and replay cursor once per visual frame in a single store update.
     const flushProjection = () => {
       cancelScheduledDrain()
       const batch = projection.takeBatch()
@@ -125,9 +126,13 @@ export function createStoryStageStreamConsumer({
       if (!hasBatch && !cursorChanged) return
       lastCommittedCursor = streamEventCursor
       lastDrainAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
-      if (hasBatch) setMessages((cur) => applyTimelineBatch(cur, batch))
-      if (cursorChanged) {
-        updateStageRun((cur) => (cur.runtime.streamEventCursor === streamEventCursor ? cur : { ...cur, runtime: { ...cur.runtime, streamEventCursor } }))
+      if (commitStreamFrame) {
+        commitStreamFrame(hasBatch ? (cur) => applyTimelineBatch(cur, batch) : null, cursorChanged ? streamEventCursor : undefined)
+      } else {
+        if (hasBatch) setMessages((cur) => applyTimelineBatch(cur, batch))
+        if (cursorChanged) {
+          updateStageRun((cur) => (cur.runtime.streamEventCursor === streamEventCursor ? cur : { ...cur, runtime: { ...cur.runtime, streamEventCursor } }))
+        }
       }
     }
 

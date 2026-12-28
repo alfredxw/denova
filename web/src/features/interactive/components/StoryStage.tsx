@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Archive, BarChart3, BookOpen, ChevronDown, Compass, Eye, EyeOff, List, Maximize2, Paperclip, Pencil, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Square, X } from 'lucide-react'
 import { motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
@@ -62,6 +62,7 @@ import { actorFieldEntries, actorName, actorTemplate, buildStoryStateModel, huma
 import { DEFAULT_STORY_STATE_DISPLAY, StateDetailsDialog, StoryStateLedger, type StoryStateDisplayPreference } from './story-state/StoryStateLedger'
 
 const EMPTY_STAGE_RUN = emptyStoryStageRun(), EMPTY_SCENES: string[] = []
+const StableMessageList = memo(MessageList)
 const INPUT_TEXT_STYLE: CSSProperties = { fontSize: 'min(var(--nova-reading-font-size, 18px), 16px)', lineHeight: 1.35, fontFamily: 'var(--nova-reading-font-family)' }
 const noop = () => undefined
 const errorMessage = (content: string) => createAgentDataMessage({ type: 'agent-error', data: { role: 'error', content } })
@@ -309,12 +310,37 @@ export function StoryStage({
   const sendBlocked = streaming && !supportsRuntimeOperation(conversationConfig.snapshot, 'queue')
   const resumeAvailable = Boolean(rt.pendingInterruptionId) && !editingTurn
   const stopAction = rt.recoveryPaused || rt.connection !== 'connected' || !supportsRuntimeOperation(conversationConfig.snapshot, 'pause') ? runtime.stop : runtime.suspend
+  const loadHistoryThroughTurnRef = useRef(loadHistoryThroughTurn)
+  loadHistoryThroughTurnRef.current = loadHistoryThroughTurn
+  const handleLoadEarlierMessages = useCallback(() => loadHistoryThroughTurnRef.current(), [])
+
   const knownSkills = useMemo(() => skillCommands.map((s) => s.name), [skillCommands])
   const knownStyleScenes = useMemo(() => uniqueStrings([...styleSceneSuggestions, ...styleScenes]), [styleSceneSuggestions, styleScenes])
   const externalStyleTokens = useMemo<ComposerTokenSpec[]>(() => styleScenes.map((scene) => ({ kind: 'style', value: scene, label: scene })), [styleScenes])
+  const builtinCommandOptions = useMemo(() => toCommandOptions(cmdMenu.builtInItems, 'builtin'), [cmdMenu.builtInItems])
+  const skillCommandOptions = useMemo(() => toCommandOptions(cmdMenu.skillItems, 'skill'), [cmdMenu.skillItems])
   const canMutateMessage = useCallback((view: AgentMessageView) => !view.metadata.turn_id || !latestTurnID || view.metadata.turn_id === latestTurnID, [latestTurnID])
   const handleOpenSubAgent = useCallback((view: AgentMessageView) => { const key = agentSubAgentSessionKey(view); if (key) setActiveSubAgentKey(key) }, [])
   const handleOpenLore = useMemo(() => (navigation ? (id: string) => navigation.open({ kind: 'lore_item', id }) : undefined), [navigation])
+  const attachmentScope = useMemo(() => (storyId ? { kind: 'story' as const, id: storyId } : undefined), [storyId])
+  const beforeContent = useMemo(() => (story ? <StoryOpeningSummary key={story.id} story={story} /> : undefined), [story])
+  const actorLore = useMemo(() => ({ projectId, items: loreItems, protagonist: story?.protagonist, onOpenItem: handleOpenLore }), [handleOpenLore, loreItems, projectId, story?.protagonist])
+  const stateDetailsAction = useMemo(() => (
+    <StateDetailsDialog
+      projectId={projectId} loreItems={loreItems} protagonist={story?.protagonist} snapshot={snapshot}
+      trigger={<Button type="button" variant="ghost" size="sm" aria-label={t('storyStage.state.viewAll')}><Maximize2 data-icon="inline-start" /><span className="story-state-ledger__details-label">{t('storyStage.state.viewAll')}</span></Button>}
+    />
+  ), [loreItems, projectId, snapshot, story?.protagonist, t])
+  const currentTurnId = snapshot?.current_turn?.id || ''
+  const showStateLedger = historyWindow.followLatest && (!streaming || liveTurn.isCurrentTurnPersisted(currentTurnId)) && storyStateModel.hasState && stateDisplayPreference !== 'director-only'
+  const animateStateLedger = Boolean(liveTurn.renderKeyFor(currentTurnId, 'assistant'))
+  const afterContent = useMemo(() => (showStateLedger ? (
+    <StoryStateLedger
+      animateEntrance={animateStateLedger} snapshot={snapshot} actorLore={actorLore}
+      displayPreference={stateDisplayPreference} onDisplayPreferenceChange={onStateDisplayPreferenceChange}
+      detailsAction={stateDetailsAction}
+    />
+  ) : undefined), [actorLore, animateStateLedger, onStateDisplayPreferenceChange, showStateLedger, snapshot, stateDetailsAction, stateDisplayPreference])
 
   return (
     <ThemeOverrideContext value={stagePreferences.theme}>
@@ -360,9 +386,9 @@ export function StoryStage({
                 <LoadingState label={t('common.loading')} layout="conversation" className="h-full min-h-0 flex-1 bg-[var(--nova-surface-2)]" />
               ) : (
                 <LoreLensContext.Provider value={loreMatcher}>
-                  <MessageList
+                  <StableMessageList
                     visible={active}
-                    projectId={projectId} attachmentScope={storyId ? { kind: 'story', id: storyId } : undefined} messages={agentMessages}
+                    projectId={projectId} attachmentScope={attachmentScope} messages={agentMessages}
                     onResolveAsk={async (view, action) => {
                       const askID = agentViewAskID(view), res = await resolveInteractiveAsk(storyId, branchId, askID, action), prev = agentViewAskInteraction(view)
                       if (prev && res.status !== 'pending') setStageLiveMessages((c) => [...c, createAgentDataMessage({ id: `ask:${askID}`, type: 'agent-ask', data: { ...prev, ...res } })])
@@ -370,20 +396,13 @@ export function StoryStage({
                       return res
                     }}
                     isStreaming={streaming} activityContent={rt.recoveryPaused ? t('storyStage.activity.recoveryPaused') : activityContent}
-                    highlightDialogue contentClassName="nova-story-reading-column" beforeContent={story && <StoryOpeningSummary key={story.id} story={story} />}
+                    highlightDialogue contentClassName="nova-story-reading-column" beforeContent={beforeContent}
                     onScrollerChange={setMessageScroller} scrollResetKey={`${storyId || 'none'}:${resolvedBranchId}`}
                     bottomPaddingClassName="pb-36" bottomPaddingPx={inputFloatHeight > 0 ? inputFloatHeight + 20 : undefined}
                     hasEarlierMessages={historyWindow.stageKey === stageKey && historyWindow.hasMore} isLoadingEarlierMessages={historyLoading}
-                    onLoadEarlierMessages={() => loadHistoryThroughTurn()} autoLoadEarlierMessages onLoadExecutionDetails={loadExecutionDetails}
-                    afterContentScroll="reveal-heading" afterContentKey={snapshot?.current_turn?.id || ''}
-                    afterContent={historyWindow.followLatest && (!streaming || liveTurn.isCurrentTurnPersisted(snapshot?.current_turn?.id || '')) && storyStateModel.hasState && stateDisplayPreference !== 'director-only' ? (
-                      <StoryStateLedger
-                        animateEntrance={Boolean(liveTurn.renderKeyFor(snapshot?.current_turn?.id || '', 'assistant'))} snapshot={snapshot}
-                        actorLore={{ projectId, items: loreItems, protagonist: story?.protagonist, onOpenItem: navigation ? (id) => navigation.open({ kind: 'lore_item', id }) : undefined }}
-                        displayPreference={stateDisplayPreference} onDisplayPreferenceChange={onStateDisplayPreferenceChange}
-                        detailsAction={<StateDetailsDialog projectId={projectId} loreItems={loreItems} protagonist={story?.protagonist} snapshot={snapshot} trigger={<Button type="button" variant="ghost" size="sm" aria-label={t('storyStage.state.viewAll')}><Maximize2 data-icon="inline-start" /><span className="story-state-ledger__details-label">{t('storyStage.state.viewAll')}</span></Button>} />}
-                      />
-                    ) : undefined}
+                    onLoadEarlierMessages={handleLoadEarlierMessages} autoLoadEarlierMessages onLoadExecutionDetails={loadExecutionDetails}
+                    afterContentScroll="reveal-heading" afterContentKey={currentTurnId}
+                    afterContent={afterContent}
                     messageStyle={stageTextStyle} collapseTraceGroups turnScrollRequest={turnScrollRequest} onVisibleTurnAnchorChange={setActiveTurnAnchorId}
                     canMutateMessage={canMutateMessage}
                     onEditMessage={(view) => {
@@ -465,7 +484,7 @@ export function StoryStage({
                     <AgentQueuedCommandList items={rt.queue} pendingCommandID={runtime.queueActionPendingCommandID} disabled={rt.abortPending || runtime.commandSubmitting} activeOperationID={streaming || rt.recoveryPaused ? rt.operationId : ''} steerDisabled={streaming && (!rt.operationId || rt.connection !== 'connected')} onSteer={runtime.steerQueuedCommand} onDelete={runtime.deleteQueuedCommand} />
                     <div className="relative min-w-0" {...attachments.dropProps}>
                       <FileReferencePicker ref={stylePickerRef} open={menuState.styleQuery !== null && styleSceneSuggestions.length > 0} query={menuState.styleQuery || ''} items={styleSceneSuggestions} onSelect={(item) => selectStyleScene(item.value)} trigger="#" placeholder={t('chat.styleReference.placeholder')} emptyText={t('chat.styleReference.empty')} heading={t('chat.styleReference.heading')} />
-                      <InputCommandMenu open={menuState.showSkills && cmdMenu.commands.length > 0} skillsOnly={false} builtinCommands={toCommandOptions(cmdMenu.builtInItems, 'builtin')} skillCommands={toCommandOptions(cmdMenu.skillItems, 'skill')} activeIndex={menuState.activeIdx} onActiveIndexChange={(activeIdx) => setMenuState((m) => ({ ...m, activeIdx }))} onSelect={(c) => selectSkillCommand(c.cmd.replace(/^\//, ''))} />
+                      <InputCommandMenu open={menuState.showSkills && cmdMenu.commands.length > 0} skillsOnly={false} builtinCommands={builtinCommandOptions} skillCommands={skillCommandOptions} activeIndex={menuState.activeIdx} onActiveIndexChange={(activeIdx) => setMenuState((m) => ({ ...m, activeIdx }))} onSelect={(c) => selectSkillCommand(c.cmd.replace(/^\//, ''))} />
                       <ConversationConfigError controller={conversationConfig} agentKey="interactive_story" />
                       <AgentComposerShell
                         draftStatus={editingTurn ? undefined : draft.status} className="nova-story-stage-composer"

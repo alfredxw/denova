@@ -135,6 +135,9 @@ func (s *Store) SetExtensionRecord(ctx context.Context, storyID, branchID string
 		if err := s.appendStoryTransactionLocked(storyID, handle.projection.Meta, ev); err != nil {
 			return err
 		}
+		if branchID == "main" && rec.TurnID == "" && rec.Owner != "" {
+			s.syncStoryIndexProjectionLocked(storyID)
+		}
 		rev = uint64(handle.projection.ExtensionRecords[key])
 		return nil
 	})

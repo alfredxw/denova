@@ -82,14 +82,14 @@ func (l *Library[T]) List() ([]T, error) {
 	builtins, order := l.builtinIndex()
 	items := make([]T, 0, len(files))
 	for _, file := range files {
-		if item, readErr := l.readFile(file); readErr != nil {
+		if item, cachedDiff, hasCachedDiff, readErr := l.readFileCached(file); readErr != nil {
 			id := strings.TrimSuffix(filepath.Base(file), ".json")
 			_, isBuiltin := builtins[id]
 			var invalid T
 			setMeta(&invalid, Meta{ID: id, Path: file, Invalid: true, Error: readErr.Error(), Custom: !isBuiltin})
 			items = append(items, invalid)
 		} else {
-			items = append(items, l.applyOwnership(item, builtins))
+			items = append(items, l.applyOwnershipCached(item, builtins, cachedDiff, hasCachedDiff))
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -109,11 +109,13 @@ func (l *Library[T]) List() ([]T, error) {
 }
 
 type cachedModuleFile struct {
-	size        int64
-	modTimeNano int64
-	revision    string
-	raw         []byte
-	keptBuiltin bool
+	size               int64
+	modTimeNano        int64
+	revision           string
+	raw                []byte
+	keptBuiltin        bool
+	hasDiffers         bool
+	differsFromBuiltin bool
 }
 
 var moduleFileCache struct {
@@ -146,7 +148,7 @@ func (l *Library[T]) Get(id string) (T, error) {
 			_, isBuiltin := builtins[id]
 			if !isBuiltin || cached.keptBuiltin {
 				if item, decErr := l.decode(cached.raw); decErr == nil {
-					return l.applyOwnership(withPathRev(item, path, cached.revision), builtins), nil
+					return l.applyOwnershipCached(withPathRev(item, path, cached.revision), builtins, cached.differsFromBuiltin, cached.hasDiffers), nil
 				}
 			}
 		}
@@ -161,11 +163,11 @@ func (l *Library[T]) Get(id string) (T, error) {
 		}
 		return l.applyOwnership(cur, builtins), nil
 	}
-	item, err := l.readFile(path)
+	item, cachedDiff, hasCachedDiff, err := l.readFileCached(path)
 	if err != nil {
 		return zero, err
 	}
-	return l.applyOwnership(item, builtins), nil
+	return l.applyOwnershipCached(item, builtins, cachedDiff, hasCachedDiff), nil
 }
 
 func (l *Library[T]) Create(item T) (T, error) {
@@ -295,6 +297,17 @@ func (l *Library[T]) ensureBuiltins() error {
 
 func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 	path := l.pathFor(id)
+	cleanPath := filepath.Clean(path)
+	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+		moduleFileCache.mu.RLock()
+		cached, ok := moduleFileCache.entries[cleanPath]
+		moduleFileCache.mu.RUnlock()
+		if ok && cached.keptBuiltin && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+			if item, decErr := l.decode(cached.raw); decErr == nil {
+				return withPathRev(item, path, cached.revision), nil
+			}
+		}
+	}
 	if snap, err := revisionfile.Read(context.Background(), path); err == nil && snap.Exists {
 		var hdr struct {
 			Version int `json:"version"`
@@ -302,7 +315,19 @@ func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 		_ = json.Unmarshal(snap.Content, &hdr)
 		if cur, err := l.decode(snap.Content); err == nil {
 			cur = withPathRev(cur, path, snap.Revision)
-			if l.spec.KeepBuiltin(cur, builtin, hdr.Version, func() bool { return l.DiffersFromBuiltin(cur, builtin) }) {
+			var computedDiff bool
+			var diffEvaluated bool
+			differs := func() bool {
+				if !diffEvaluated {
+					computedDiff = l.DiffersFromBuiltin(cur, builtin)
+					diffEvaluated = true
+				}
+				return computedDiff
+			}
+			if l.spec.KeepBuiltin(cur, builtin, hdr.Version, differs) {
+				if !diffEvaluated {
+					computedDiff = l.DiffersFromBuiltin(cur, builtin)
+				}
 				if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
 					moduleFileCache.mu.Lock()
 					if moduleFileCache.entries == nil {
@@ -310,9 +335,10 @@ func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 					} else if len(moduleFileCache.entries) >= 256 {
 						clear(moduleFileCache.entries)
 					}
-					moduleFileCache.entries[filepath.Clean(path)] = cachedModuleFile{
+					moduleFileCache.entries[cleanPath] = cachedModuleFile{
 						size: info.Size(), modTimeNano: info.ModTime().UnixNano(),
-						revision: snap.Revision, raw: append([]byte(nil), snap.Content...), keptBuiltin: true,
+						revision: snap.Revision, raw: append([]byte(nil), snap.Content...),
+						keptBuiltin: true, hasDiffers: true, differsFromBuiltin: computedDiff,
 					}
 					moduleFileCache.mu.Unlock()
 				}
@@ -329,13 +355,49 @@ func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 	return withPathRev(doc.Value, path, doc.Revision), nil
 }
 
-func (l *Library[T]) readFile(path string) (T, error) {
-	doc, err := l.fileStore(path).Read(context.Background())
-	if err != nil {
-		var zero T
-		return zero, err
+func (l *Library[T]) readFileCached(path string) (T, bool, bool, error) {
+	var zero T
+	cleanPath := filepath.Clean(path)
+	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+		moduleFileCache.mu.RLock()
+		cached, ok := moduleFileCache.entries[cleanPath]
+		moduleFileCache.mu.RUnlock()
+		if ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+			if item, decErr := l.decode(cached.raw); decErr == nil {
+				return withPathRev(item, path, cached.revision), cached.differsFromBuiltin, cached.hasDiffers, nil
+			}
+		}
 	}
-	return withPathRev(doc.Value, path, doc.Revision), nil
+	snap, err := revisionfile.Read(context.Background(), path)
+	if err != nil {
+		return zero, false, false, err
+	}
+	if !snap.Exists {
+		return zero, false, false, os.ErrNotExist
+	}
+	item, err := l.decode(snap.Content)
+	if err != nil {
+		return zero, false, false, err
+	}
+	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+		moduleFileCache.mu.Lock()
+		if moduleFileCache.entries == nil {
+			moduleFileCache.entries = make(map[string]cachedModuleFile, 32)
+		} else if len(moduleFileCache.entries) >= 256 {
+			clear(moduleFileCache.entries)
+		}
+		moduleFileCache.entries[cleanPath] = cachedModuleFile{
+			size: info.Size(), modTimeNano: info.ModTime().UnixNano(),
+			revision: snap.Revision, raw: append([]byte(nil), snap.Content...),
+		}
+		moduleFileCache.mu.Unlock()
+	}
+	return withPathRev(item, path, snap.Revision), false, false, nil
+}
+
+func (l *Library[T]) readFile(path string) (T, error) {
+	item, _, _, err := l.readFileCached(path)
+	return item, err
 }
 
 func (l *Library[T]) decode(data []byte) (T, error) {
@@ -375,11 +437,19 @@ func withPathRev[T any](item T, path, rev string) T {
 }
 
 func (l *Library[T]) applyOwnership(item T, builtins map[string]T) T {
+	return l.applyOwnershipCached(item, builtins, false, false)
+}
+
+func (l *Library[T]) applyOwnershipCached(item T, builtins map[string]T, cachedDiff, hasCachedDiff bool) T {
 	m := getMeta(item)
 	if b, ok := builtins[m.ID]; !ok {
 		m.Custom, m.BuiltinOverridden = true, false
 	} else {
-		m.Custom, m.BuiltinOverridden = false, m.BuiltinOverridden || l.DiffersFromBuiltin(item, b)
+		diff := cachedDiff
+		if !hasCachedDiff {
+			diff = l.DiffersFromBuiltin(item, b)
+		}
+		m.Custom, m.BuiltinOverridden = false, m.BuiltinOverridden || diff
 	}
 	setMeta(&item, m)
 	return item

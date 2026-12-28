@@ -698,7 +698,7 @@ func (a *App) prepareInteractiveAgentCycle(ctx context.Context, req InteractiveA
 	cycle.conversation = interactiveapp.NewConversation(
 		cycle.store, cycle.novaDir, cycle.workspace, cycle.storyID, cycle.branchID,
 		cycle.request.Message, cycle.runtimeCfg.InteractiveReplyTargetChars, &cycle.runtimeCfg,
-	).WithCycleStoryConfig(storyCtx.Meta).WithInputVisibility(cycle.request.InputVisibility).WithBaseParentID(expectedHead).WithRegenerateTarget(regenTurnID).WithExecutionParentPinning().WithOpeningStateSchema(storyCtx).WithRequiredProtagonistSelection(requireProtag)
+	).WithCycleStoryConfig(storyCtx.Meta).WithPreloadedCycleContext(storyCtx, teller, storyRuntime).WithInputVisibility(cycle.request.InputVisibility).WithBaseParentID(expectedHead).WithRegenerateTarget(regenTurnID).WithExecutionParentPinning().WithOpeningStateSchema(storyCtx).WithRequiredProtagonistSelection(requireProtag)
 
 	toolCtx := agentinteractive.InteractiveStoryToolContext{
 		Store: cycle.store, PresentationSelectedByHost: cycle.conversation.PresentationSelectedByHost(),

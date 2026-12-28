@@ -25,7 +25,7 @@ interface GraphLayout {
 
 const DEFAULT_METRICS: GraphMetrics = { columnWidth: 220, laneHeight: 74, nodeCardWidth: 176, nodeDotX: 18, nodeCenterY: 26, left: 32, top: 26, right: 72, bottom: 24 }
 const BRANCH_COLORS = ['#7fa7d9', '#d6aa62', '#81b38d', '#c98c8c', '#a795d8', '#72b8b7'].map((color) => ({ color, colorSoft: `color-mix(in srgb, ${color} 14%, transparent)` }))
-const isEmptyBranch = (b: BranchSummary, nodes: PlotNode[]) => b.id !== 'main' && b.head === b.from_event && !nodes.some((n) => n.branch_id === b.id)
+const isEmptyBranch = (b: BranchSummary, branchesWithNodes: ReadonlySet<string>) => b.id !== 'main' && b.head === b.from_event && !branchesWithNodes.has(b.id)
 const scrollToPoint = (el: HTMLElement, left: number, top: number, behavior: ScrollBehavior) =>
   typeof el.scrollTo === 'function' ? el.scrollTo({ left, top, behavior }) : ((el.scrollLeft = left), (el.scrollTop = top))
 const connectionPath = (from: { x: number; y: number }, to: { x: number; y: number }, m: GraphMetrics) => {
@@ -92,6 +92,8 @@ function MobileTimelineView({ nodes, branches, currentBranchId, selectedId, form
     return nodes.filter((n) => path.has(n.id) || n.branch_id === currentBranchId)
   }, [current?.from_event, current?.head, currentBranchId, nodes])
 
+  const branchesWithNodes = useMemo(() => new Set(nodes.map((n) => n.branch_id)), [nodes])
+
   return (
     <section className="flex h-full min-h-0 min-w-0 flex-col bg-background" aria-label={t('branchTimeline.title')}>
       <header className="flex shrink-0 flex-col gap-2 border-b p-3">
@@ -106,7 +108,7 @@ function MobileTimelineView({ nodes, branches, currentBranchId, selectedId, form
         </Select>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
-        {current && isEmptyBranch(current, nodes) && (
+        {current && isEmptyBranch(current, branchesWithNodes) && (
           <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border p-3 text-sm text-muted-foreground">
             <span>{t('branchTimeline.emptyBranch')}</span>
             <Button variant="ghost" aria-label={t('branchTimeline.deleteEmptyBranch')} onClick={() => onDeleteBranch(current)}><Trash2 /></Button>
@@ -173,8 +175,8 @@ function DesktopTimelineView({ snapshot, nodes, graphBranches, currentBranchId, 
     return () => { obs?.disconnect(); ac.abort(); node.style.touchAction = prevTouch }
   }, [])
 
-  const emptyBranchCount = graphBranches.filter((b) => isEmptyBranch(b, nodes)).length
   const layout = useMemo(() => buildGraphLayout(nodes, graphBranches, buildMetrics(scrollSize.width), scrollSize), [graphBranches, nodes, scrollSize])
+  const emptyBranchCount = layout.emptyBranches.length
   const nodeOrderByID = useMemo(() => new Map(nodes.map((n, i) => [n.id, i + 1])), [nodes])
   const currentPos = useMemo(() => {
     const head = graphBranches.find((b) => b.id === currentBranchId)?.head, p = layout.positionedNodes
@@ -292,7 +294,7 @@ function MiniMap({ layout, scrollRef, ariaLabel }: { layout: GraphLayout; scroll
         {layout.connections.map((c) => <path key={`m-${c.from.node.id}-${'node' in c.to ? c.to.node.id : c.to.branch.id}`} d={connectionPath(c.from, c.to, layout.metrics)} fill="none" stroke={c.color} strokeWidth={c.branchChanged ? 5 : 4} strokeDasharray={c.dashed ? '10 12' : undefined} strokeLinecap="round" opacity={c.dashed ? 0.18 : 0.34} />)}
         {layout.positionedNodes.map((i) => <circle key={`mn-${i.node.id}`} cx={i.x + layout.metrics.nodeDotX} cy={i.y + layout.metrics.nodeCenterY} r={i.node.current || i.node.head ? 6 : 4.5} fill={i.node.current ? 'var(--nova-text)' : i.color} opacity={i.node.current ? 0.95 : 0.62} />)}
       </svg>
-      <div className="absolute rounded-[5px] border border-white/45 bg-white/10 shadow-[0_0_0_1px_rgba(0,0,0,0.35),0_0_18px_rgba(216,216,216,0.16),inset_0_1px_0_rgba(255,255,255,0.22)] transition-all duration-150 group-active:duration-0" style={{ left: `${vp.left}%`, top: `${vp.top}%`, width: `${vp.width}%`, height: `${vp.height}%` }} />
+      <div className="absolute rounded-[5px] border border-white/45 bg-white/10 shadow-[0_0_0_1px_rgba(0,0,0,0.35),0_0_18px_rgba(216,216,216,0.16),inset_0_1px_0_rgba(255,255,255,0.22)] transition-[left,top,width,height] duration-150 group-active:duration-0" style={{ left: `${vp.left}%`, top: `${vp.top}%`, width: `${vp.width}%`, height: `${vp.height}%` }} />
     </div>
   )
 }
@@ -312,8 +314,9 @@ function buildGraphLayout(nodes: PlotNode[], branches: BranchSummary[], metrics:
   }
   nodes.forEach((n) => depth(n.id))
 
+  const branchesWithNodes = new Set(nodes.map((n) => n.branch_id))
   const rowsByBranch = new Map<string, TimelineRow>()
-  branches.forEach((b, i) => rowsByBranch.set(b.id, { branchId: b.id, branch: b, nodes: [], startColumn: Math.max(0, b.from_event ? (colById.get(b.from_event) ?? 0) + 1 : 0), empty: isEmptyBranch(b, nodes), ...BRANCH_COLORS[i % BRANCH_COLORS.length] }))
+  branches.forEach((b, i) => rowsByBranch.set(b.id, { branchId: b.id, branch: b, nodes: [], startColumn: Math.max(0, b.from_event ? (colById.get(b.from_event) ?? 0) + 1 : 0), empty: isEmptyBranch(b, branchesWithNodes), ...BRANCH_COLORS[i % BRANCH_COLORS.length] }))
   for (const n of nodes) {
     if (!rowsByBranch.has(n.branch_id)) rowsByBranch.set(n.branch_id, { branchId: n.branch_id, nodes: [], startColumn: 0, empty: false, ...BRANCH_COLORS[rowsByBranch.size % BRANCH_COLORS.length] })
     rowsByBranch.get(n.branch_id)!.nodes.push(n)

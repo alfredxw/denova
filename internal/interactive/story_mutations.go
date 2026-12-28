@@ -605,7 +605,6 @@ func (s *Store) CreateBranch(storyID string, req CreateBranchRequest) (BranchSum
 		if err := s.appendAndSyncLocked(storyID, meta, ev, sw); err != nil {
 			return err
 		}
-		s.evictStoryJournalBestEffortLocked(storyID, "branch creation")
 		out = BranchSummary{ID: branchID, Head: parentID, From: fromBranch, FromEvent: parentID, Title: title, CreatedAt: now, Current: true}
 		return nil
 	})
@@ -628,7 +627,6 @@ func (s *Store) SwitchBranch(storyID, branchID string) error {
 		if err := s.appendAndSyncLocked(storyID, meta, ev); err != nil {
 			return err
 		}
-		s.evictStoryJournalBestEffortLocked(storyID, "branch switch")
 		return nil
 	})
 }

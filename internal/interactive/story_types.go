@@ -209,6 +209,7 @@ type StorySummary struct {
 	Branches                int                           `json:"branches"`
 	Events                  int                           `json:"events"`
 	TurnCount               int                           `json:"turn_count"`
+	ExtensionOwners         *[]string                     `json:"extension_owners,omitempty"`
 }
 
 type StoryOpeningConfig struct {

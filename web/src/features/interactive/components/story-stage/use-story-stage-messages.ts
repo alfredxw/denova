@@ -1,6 +1,6 @@
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import type { AgentAskInteraction, InteractiveImage, InteractiveImageError } from '@/lib/api'
-import { selectAgentTokenUsageRecords } from '@/lib/agent-message-view'
+import { selectAgentTokenUsageRecords, type AgentTokenUsageRecord } from '@/lib/agent-message-view'
 import { reconcileTimelineItems, type AgentMessageMetadata, type AgentUIMessage } from '@/lib/agent-ui'
 import { agentMessageDisplayText, agentMessageHasDataPart, createAgentDataMessage, createAgentReasoningMessage, createAgentTextMessage, createAgentToolMessage } from '@/lib/agent-ui-message'
 import type { Snapshot, TokenUsageEvent, TurnDisplayEvent, TurnEvent } from '../../types'
@@ -15,6 +15,17 @@ function parseJSON(raw?: string): Record<string, unknown> | null {
 const readImage = (raw?: string) => { const r = parseJSON(raw); return r?.schema === 'interactive_image.v1' && typeof r.image_path === 'string' && r.image_path ? r as unknown as InteractiveImage : undefined }
 const readImageErr = (raw?: string) => { const r = parseJSON(raw); return r?.schema === 'interactive_image_error.v1' ? r as unknown as InteractiveImageError : undefined }
 
+interface TurnProjectionCacheEntry {
+  optimistic: InteractiveImage[] | undefined
+  userKey: string | undefined
+  assistantKey: string | undefined
+  messages: AgentUIMessage[]
+}
+
+const turnProjectionCache = new WeakMap<TurnEvent, TurnProjectionCacheEntry>()
+const turnNavItemCache = new WeakMap<TurnEvent, TurnNavigationItem>()
+const pendingEventMessageCache = new WeakMap<TurnDisplayEvent, AgentUIMessage>()
+
 const displayMeta = (e: TurnDisplayEvent): AgentMessageMetadata => ({
   created_at: e.created_at, run_id: e.run_id, agent_cycle: e.agent_cycle, display_segment_id: e.id,
   agent_kind: e.agent_kind, agent_name: e.agent_name, root_agent_name: e.root_agent_name, run_path: e.run_path,
@@ -23,8 +34,15 @@ const displayMeta = (e: TurnDisplayEvent): AgentMessageMetadata => ({
 })
 
 function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined, renderKeyFor: (id: string, role: 'user' | 'assistant') => string | undefined) {
+  const userKey = renderKeyFor(turn.id, 'user')
+  const assistantKey = renderKeyFor(turn.id, 'assistant')
+  const cached = turnProjectionCache.get(turn)
+  if (cached && cached.optimistic === optimistic && cached.userKey === userKey && cached.assistantKey === assistantKey) {
+    return cached.messages
+  }
+
   const messages: AgentUIMessage[] = turn.user_context_only ? [] : [createAgentTextMessage({
-    id: renderKeyFor(turn.id, 'user') || `${turn.id}-user`, role: 'user', text: turn.user,
+    id: userKey || `${turn.id}-user`, role: 'user', text: turn.user,
     metadata: { display_role: 'user', created_at: turn.ts, turn_id: turn.id, navigation_turn_id: turn.id, ...(turn.attachments?.length ? { attachments: turn.attachments } : {}) },
   })]
   const events = (turn.display_events || []).filter((e) => e.status !== 'discarded')
@@ -55,7 +73,7 @@ function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined
     }
   })
 
-  const assistantId = renderKeyFor(turn.id, 'assistant') || `${turn.id}-assistant`
+  const assistantId = assistantKey || `${turn.id}-assistant`
   const images: InteractiveImage[] = []
   for (const img of [...deferredImages.map((e) => readImage(e.result)).filter((i): i is InteractiveImage => Boolean(i)), ...(optimistic || [])]) {
     if (img.image_path && !images.some((cur) => cur.image_path === img.image_path)) images.push(img)
@@ -75,7 +93,29 @@ function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined
     })
   }
   messages.push(...after)
+  turnProjectionCache.set(turn, { optimistic, userKey, assistantKey, messages })
   return messages
+}
+
+function projectTurnNavItem(turn: TurnEvent): TurnNavigationItem {
+  const cached = turnNavItemCache.get(turn)
+  if (cached) return cached
+  const item: TurnNavigationItem = { anchorId: turn.id, user: turn.user, narrative: sanitizeStoredNarrative(turn.narrative), contextOnly: turn.user_context_only }
+  turnNavItemCache.set(turn, item)
+  return item
+}
+
+function projectPendingEvent(e: TurnDisplayEvent, index: number): AgentUIMessage {
+  const cached = pendingEventMessageCache.get(e)
+  if (cached) return cached
+  const msg = createAgentDataMessage({
+    id: e.id || `pending-${e.role}-${index}`,
+    type: e.role === 'todo_updated' ? 'agent-todo' : 'agent-context-compaction',
+    data: e.role === 'todo_updated' ? (parseJSON(e.content) ?? {}) : { ...e, status: e.status || 'success' },
+    metadata: displayMeta(e),
+  })
+  pendingEventMessageCache.set(e, msg)
+  return msg
 }
 
 /** Projects persisted turns and ephemeral display events into the shared UI message protocol. */
@@ -112,7 +152,7 @@ export function useStoryStageMessages({
   )
 
   const persistedNavItems = useMemo<TurnNavigationItem[]>(
-    () => storyPathTurns.map((t) => ({ anchorId: t.id, user: t.user, narrative: sanitizeStoredNarrative(t.narrative), contextOnly: t.user_context_only })),
+    () => storyPathTurns.map(projectTurnNavItem),
     [storyPathTurns],
   )
 
@@ -128,12 +168,10 @@ export function useStoryStageMessages({
     const pendingEvents = snapshot?.pending_display_events || []
     const liveWithoutUsage = hasPersistedLiveTurn ? [] : liveMessages.filter((m) => !agentMessageHasDataPart(m, 'agent-token-usage'))
     if (!pendingEvents.length && !liveWithoutUsage.length && !pendingAsk) return persistedTurnMessages
+    const liveIds = pendingEvents.length ? new Set(liveMessages.map((m) => m.id)) : null
     return reconcileTimelineItems([
       ...persistedTurnMessages,
-      ...pendingEvents.filter((e) => !liveMessages.some((m) => m.id === e.id)).map((e, i) => createAgentDataMessage({
-        id: e.id || `pending-${e.role}-${i}`, type: e.role === 'todo_updated' ? 'agent-todo' : 'agent-context-compaction',
-        data: e.role === 'todo_updated' ? JSON.parse(e.content || '{}') : { ...e, status: e.status || 'success' }, metadata: displayMeta(e),
-      })),
+      ...pendingEvents.filter((e) => !e.id || !liveIds?.has(e.id)).map(projectPendingEvent),
       ...liveWithoutUsage,
       ...(pendingAsk ? [createAgentDataMessage({ id: `ask:${pendingAsk.id}`, type: 'agent-ask', data: { ...pendingAsk } })] : []),
     ])
@@ -144,16 +182,32 @@ export function useStoryStageMessages({
     return [...persistedNavItems, { anchorId: liveTurnNavigationAnchorId, user: latestLiveTurn.user, narrative: latestLiveTurn.narrative, pending: streaming || !latestLiveTurn.narrative.trim() }]
   }, [hasPersistedLiveTurn, latestLiveTurn, liveTurnNavigationAnchorId, persistedNavItems, streaming])
 
-  const liveTokenUsage = useMemo(() => liveMessages.filter((m) => m.kind === 'token_usage'), [liveMessages])
+  const prevLiveTokenUsageRef = useRef<AgentUIMessage[]>([])
+  const liveTokenUsage = useMemo(() => {
+    const next = liveMessages.filter((m) => m.kind === 'token_usage')
+    const prev = prevLiveTokenUsageRef.current
+    if (prev.length === next.length && prev.every((item, idx) => item === next[idx])) return prev
+    prevLiveTokenUsageRef.current = next
+    return next
+  }, [liveMessages])
+  const prevTokenUsageRef = useRef<AgentTokenUsageRecord[]>([])
   const tokenUsageMessages = useMemo(() => {
-    if (!liveTokenUsage.length) return selectAgentTokenUsageRecords(persistedTokenUsage)
-    const merged = [...persistedTokenUsage]
-    const runKey = (m: AgentUIMessage) => (typeof m.data?.run_id === 'string' && m.data.run_id) || m.metadata?.run_id || ''
-    for (const next of liveTokenUsage) {
-      const id = runKey(next), idx = id ? merged.findIndex((item) => runKey(item) === id) : -1
-      if (idx >= 0) merged[idx] = next; else merged.push(next)
+    let next: AgentTokenUsageRecord[]
+    if (!liveTokenUsage.length) {
+      next = selectAgentTokenUsageRecords(persistedTokenUsage)
+    } else {
+      const merged = [...persistedTokenUsage]
+      const runKey = (m: AgentUIMessage) => (typeof m.data?.run_id === 'string' && m.data.run_id) || m.metadata?.run_id || ''
+      for (const item of liveTokenUsage) {
+        const id = runKey(item), idx = id ? merged.findIndex((existing) => runKey(existing) === id) : -1
+        if (idx >= 0) merged[idx] = item; else merged.push(item)
+      }
+      next = selectAgentTokenUsageRecords(merged)
     }
-    return selectAgentTokenUsageRecords(merged)
+    const prev = prevTokenUsageRef.current
+    if (prev.length === next.length && prev.every((item, idx) => item === next[idx])) return prev
+    prevTokenUsageRef.current = next
+    return next
   }, [liveTokenUsage, persistedTokenUsage])
 
   const turnsById = useMemo(() => new Map<string, TurnEvent>((snapshot?.turns || []).map((t) => [t.id, t])), [snapshot?.turns])
