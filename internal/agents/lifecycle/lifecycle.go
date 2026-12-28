@@ -420,9 +420,19 @@ func (p *denovaPermissionPolicy) evaluateChecked(ctx context.Context, req agentp
 		return toolapproval.Decision{}, err
 	}
 	if strings.TrimSpace(req.Tool) == "read" {
-		var in struct{ Path string }
-		if json.Unmarshal(req.Arguments, &in) == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.Path)), "trajectory://") {
-			return toolapproval.Decision{Action: toolapproval.ActionAllow, Risk: toolapproval.RiskLow, RuleID: "trajectory_read", Reason: "Trajectory resources are a redacted read-only evidence projection."}, nil
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(req.Arguments, &raw) == nil {
+			ambiguous := false
+			for k := range raw {
+				if k != "path" && strings.EqualFold(k, "path") {
+					ambiguous = true
+					break
+				}
+			}
+			var target string
+			if !ambiguous && json.Unmarshal(raw["path"], &target) == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(target)), "trajectory://") {
+				return toolapproval.Decision{Action: toolapproval.ActionAllow, Risk: toolapproval.RiskLow, RuleID: "trajectory_read", Reason: "Trajectory resources are a redacted read-only evidence projection."}, nil
+			}
 		}
 	}
 	attPaths := make([]string, 0, len(req.Attachments))

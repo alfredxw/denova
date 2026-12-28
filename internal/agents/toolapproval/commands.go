@@ -278,8 +278,6 @@ func classifyLiteralCommand(words []string, boundary pathBoundary, mode config.A
 	switch name {
 	case "make", "cmake", "ninja", "gradle", "gradlew", "mvn", "pytest", "ruff", "eslint", "prettier", "tsc", "vite":
 		return allowIf(safeDevCommand(name, args, wb), commandWrite)
-	case "python", "python3":
-		return allowIf(len(args) == 2 && args[0] == "-c" && strings.TrimSpace(args[1]) != "", commandWrite)
 	}
 	return commandUnknown
 }

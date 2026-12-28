@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -332,35 +333,211 @@ func PlanFilesystemRead(projectRoot, toolName, arguments string) (FilesystemRead
 	}
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "read":
-		var in struct{ Path string `json:"path"` }
-		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
+		fields, err := decodeExactJSONObjectFields(arguments, "path")
+		if err != nil {
 			return FilesystemReadPlan{}, true, fmt.Errorf("decode read access: %w", err)
 		}
-		if hasResourceScheme(in.Path) {
+		path, err := decodeOptionalJSONString(fields["path"])
+		if err != nil {
+			return FilesystemReadPlan{}, true, fmt.Errorf("decode read access: %w", err)
+		}
+		if hasResourceScheme(path) {
 			return FilesystemReadPlan{}, false, nil
 		}
-		target, err := w.resolveReadPath(in.Path, true)
-		if err != nil || target.scope != FilesystemScopeExternal {
+		target, err := w.resolveReadPath(path, true)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				plan, missErr := w.planMissingReadPath(path)
+				return plan, true, missErr
+			}
 			return FilesystemReadPlan{}, true, err
+		}
+		if target.scope != FilesystemScopeExternal {
+			return FilesystemReadPlan{}, true, nil
 		}
 		return FilesystemReadPlan{External: []FilesystemReadGrant{readGrant(target)}}, true, nil
 	case "glob":
-		var in globInput
-		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
+		fields, err := decodeExactJSONObjectFields(arguments, "paths")
+		if err != nil {
 			return FilesystemReadPlan{}, true, fmt.Errorf("decode glob access: %w", err)
 		}
-		_, _, plan, err := w.globDomains(normalizeRequestedPaths(in.Paths))
+		paths, err := decodeOptionalJSONStringSlice(fields["paths"])
+		if err != nil {
+			return FilesystemReadPlan{}, true, fmt.Errorf("decode glob access: %w", err)
+		}
+		normPaths := normalizeRequestedPaths(paths)
+		_, _, plan, err := w.globDomains(normPaths)
+		if err != nil && errors.Is(err, os.ErrNotExist) && len(normPaths) == 1 && !strings.ContainsAny(normPaths[0], "*?[{") {
+			missPlan, missErr := w.planMissingReadPath(normPaths[0])
+			return normalizeFilesystemReadPlan(missPlan), true, missErr
+		}
 		return normalizeFilesystemReadPlan(plan), true, err
 	case "grep":
-		var in grepInput
-		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
+		fields, err := decodeExactJSONObjectFields(arguments, "path", "paths")
+		if err != nil {
 			return FilesystemReadPlan{}, true, fmt.Errorf("decode grep access: %w", err)
 		}
-		_, _, plan, err := w.resolveGrepPaths(in.toRequest().Paths)
-		return plan, true, err
+		singlePath, err := decodeOptionalJSONString(fields["path"])
+		if err != nil {
+			return FilesystemReadPlan{}, true, fmt.Errorf("decode grep access: %w", err)
+		}
+		listPaths, err := decodeOptionalJSONStringSlice(fields["paths"])
+		if err != nil {
+			return FilesystemReadPlan{}, true, fmt.Errorf("decode grep access: %w", err)
+		}
+		reqPaths := (grepInput{Path: singlePath, Paths: listPaths}).toRequest().Paths
+		var plan FilesystemReadPlan
+		for _, raw := range reqPaths {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				continue
+			}
+			tgt, err := w.resolveReadPath(v, true)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					missPlan, missErr := w.planMissingReadPath(v)
+					if missErr != nil {
+						return FilesystemReadPlan{}, true, missErr
+					}
+					plan.External = append(plan.External, missPlan.External...)
+					continue
+				}
+				return FilesystemReadPlan{}, true, err
+			}
+			if tgt.scope == FilesystemScopeExternal {
+				plan.External = append(plan.External, readGrant(tgt))
+			}
+		}
+		return normalizeFilesystemReadPlan(plan), true, nil
 	default:
 		return FilesystemReadPlan{}, false, nil
 	}
+}
+
+// planMissingReadPath classifies a non-existent path by resolving its deepest
+// existing ancestor so missing project paths fail naturally in the tool while
+// external or symlink-escaped paths remain subject to permission checks.
+func (w *LocalWorkspace) planMissingReadPath(input string) (FilesystemReadPlan, error) {
+	if w == nil || w.root == "" {
+		return FilesystemReadPlan{}, errors.New("filesystem Project root is not configured")
+	}
+	if input = strings.TrimSpace(input); input == "" {
+		return FilesystemReadPlan{}, errors.New("filesystem path is required")
+	}
+	native := filepath.FromSlash(input)
+	if isAbsoluteFilesystemPath(input) && !filepath.IsAbs(native) {
+		return FilesystemReadPlan{}, fmt.Errorf("absolute path is not valid on this host: %s", input)
+	}
+	abs := native
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(w.root, abs)
+	}
+	abs = filepath.Clean(abs)
+	existing := abs
+	var tail []string
+	for {
+		if _, err := os.Lstat(existing); err == nil {
+			canonical, err := filepath.EvalSymlinks(existing)
+			if err != nil {
+				return FilesystemReadPlan{}, fmt.Errorf("resolve filesystem path %s: %w", filepath.ToSlash(abs), err)
+			}
+			canonical = filepath.Clean(canonical)
+			for i := len(tail) - 1; i >= 0; i-- {
+				canonical = filepath.Join(canonical, tail[i])
+			}
+			if _, inside := relativeInside(w.root, canonical); inside {
+				if err := w.verifyRootIdentity(); err != nil {
+					return FilesystemReadPlan{}, err
+				}
+				return FilesystemReadPlan{}, nil
+			}
+			return FilesystemReadPlan{External: []FilesystemReadGrant{{Path: filepath.ToSlash(canonical)}}}, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return FilesystemReadPlan{}, fmt.Errorf("inspect filesystem path %s: %w", filepath.ToSlash(abs), err)
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return FilesystemReadPlan{}, fmt.Errorf("resolve filesystem path %s: %w", filepath.ToSlash(abs), os.ErrNotExist)
+		}
+		tail = append(tail, filepath.Base(existing))
+		existing = parent
+	}
+}
+
+// decodeExactJSONObjectFields parses one strict JSON object and rejects
+// duplicate keys or case-folded collisions against security-sensitive fields.
+func decodeExactJSONObjectFields(raw string, securityFields ...string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode JSON object: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("tool arguments must be a JSON object")
+	}
+	out := make(map[string]json.RawMessage, len(securityFields))
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("decode JSON object key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("JSON object key must be a string")
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate JSON property %q", key)
+		}
+		seen[key] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("decode JSON property %q: %w", key, err)
+		}
+		for _, field := range securityFields {
+			if key == field {
+				out[field] = val
+			} else if strings.EqualFold(key, field) {
+				return nil, fmt.Errorf("ambiguous case-folded JSON property %q conflicts with %q", key, field)
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("decode JSON object end: %w", err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, errors.New("expected end of JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("unexpected trailing JSON content")
+		}
+		return nil, fmt.Errorf("unexpected trailing JSON content: %w", err)
+	}
+	return out, nil
+}
+
+func decodeOptionalJSONString(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return "", nil
+	}
+	var out string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func decodeOptionalJSONStringSlice(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // --- Workspace write & edit tools ---

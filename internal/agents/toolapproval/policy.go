@@ -233,7 +233,7 @@ func evaluateFilesystemRead(req Request) (Decision, bool) {
 	}
 	switch {
 	case err != nil:
-		return decide(ActionAllow, "filesystem_read_validation", RiskLow, "Tool validation remains authoritative."), true
+		return decide(ActionDeny, "invalid_filesystem_read_arguments", RiskHigh, "Filesystem read arguments or workspace boundary could not be verified."), true
 	case len(plan.External) == 0:
 		return decide(ActionAllow, "project_filesystem_read", RiskLow, "Filesystem read is contained by the current Project."), true
 	case len(req.AttachmentPaths) > 0 && !slices.ContainsFunc(plan.External, func(target agenttools.FilesystemReadGrant) bool {

@@ -372,6 +372,62 @@ func TestWriteEditGlobGrepAndFactoryIdentities(t *testing.T) {
 		}
 	})
 
+	t.Run("plan_filesystem_read_strict_json_and_missing_paths", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		project, outside := filepath.Join(parent, "project"), filepath.Join(parent, "outside")
+		mustWriteFile(t, project, "in.md", "ok\n")
+		mustWriteFile(t, outside, "secret.md", "secret\n")
+		extFile := filepath.ToSlash(filepath.Join(outside, "secret.md"))
+		extMissing := filepath.ToSlash(filepath.Join(outside, "does-not-exist.md"))
+
+		if plan, handled, err := PlanFilesystemRead(project, "read", `{"path":"in.md","offset":1,"limit":5}`); !handled || err != nil || len(plan.External) != 0 {
+			t.Fatalf("valid project read = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if plan, handled, err := PlanFilesystemRead(project, "read", `{"path":"missing.md"}`); !handled || err != nil || len(plan.External) != 0 {
+			t.Fatalf("missing project read = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if plan, handled, err := PlanFilesystemRead(project, "read", `{"path":"skill://demo/SKILL.md"}`); handled || err != nil || len(plan.External) != 0 {
+			t.Fatalf("resource URI read = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if plan, handled, err := PlanFilesystemRead(project, "read", fmt.Sprintf(`{"path":%q}`, extMissing)); !handled || err != nil || len(plan.External) != 1 || plan.External[0].Path != extMissing {
+			t.Fatalf("missing external read = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if plan, handled, err := PlanFilesystemRead(project, "grep", fmt.Sprintf(`{"pattern":"x","path":%q}`, extMissing)); !handled || err != nil || len(plan.External) != 1 || plan.External[0].Path != extMissing {
+			t.Fatalf("missing external grep = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if plan, handled, err := PlanFilesystemRead(project, "grep", `{"pattern":"x","path":"missing-dir"}`); !handled || err != nil || len(plan.External) != 0 {
+			t.Fatalf("missing project grep = %+v handled=%v err=%v", plan, handled, err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(outside, filepath.Join(project, "escape")); err != nil {
+				t.Fatal(err)
+			}
+			if plan, handled, err := PlanFilesystemRead(project, "read", `{"path":"escape/does-not-exist.md"}`); !handled || err != nil || len(plan.External) != 1 || plan.External[0].Path != extMissing {
+				t.Fatalf("symlink escaped missing read = %+v handled=%v err=%v", plan, handled, err)
+			}
+		}
+		for _, tc := range []struct {
+			tool, raw string
+		}{
+			{"read", fmt.Sprintf(`{"path":%q,"Path":"."}`, extFile)},
+			{"read", fmt.Sprintf(`{"path":%q,"path":"."}`, extFile)},
+			{"read", fmt.Sprintf(`{"path":%q,}`, extFile)},
+			{"read", `{"path":123}`},
+			{"read", `{}`},
+			{"read", `{"path":"in.md"} {"path":"."}`},
+			{"glob", fmt.Sprintf(`{"paths":[%q],"Paths":["."]}`, extFile)},
+			{"grep", fmt.Sprintf(`{"pattern":"x","path":%q,"Path":"."}`, extFile)},
+			{"grep", fmt.Sprintf(`{"pattern":"x","paths":[%q],"Paths":["."]}`, extFile)},
+		} {
+			if _, handled, err := PlanFilesystemRead(project, tc.tool, tc.raw); !handled || err == nil {
+				t.Fatalf("PlanFilesystemRead(%s, %s) must fail closed, got handled=%v err=%v", tc.tool, tc.raw, handled, err)
+			}
+		}
+	})
+
 	t.Run("factories_reject_zero_identity", func(t *testing.T) {
 		validRead, _ := NewReadAdapter(agentschema.CapabilityIdentity{Kind: "test.p", Version: 1}, "p", func(context.Context, string) (bool, error) { return true, nil }, func(context.Context, struct{ Path string `json:"path"` }) (ReadResult, error) { return ReadResult{}, nil })
 		for _, tc := range []struct {

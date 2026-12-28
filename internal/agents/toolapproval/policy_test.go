@@ -100,6 +100,8 @@ func TestEvaluateStructuredBrowserAndFilesystem(t *testing.T) {
 		ruleID string
 	}{
 		{config.AgentApprovalAsk, "read", map[string]any{"path": "in.md"}, nil, nil, ActionAllow, "project_filesystem_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": "missing.md"}, nil, nil, ActionAllow, "project_filesystem_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": filepath.Join(other, "missing.md")}, nil, nil, ActionPrompt, "external_filesystem_read"},
 		{config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, nil, []string{extFile}, ActionAllow, "attached_file_read"},
 		{config.AgentApprovalAsk, "read", map[string]any{"path": siblingFile}, nil, []string{extFile}, ActionPrompt, "external_filesystem_read"},
 		{config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, nil, nil, ActionPrompt, "external_filesystem_read"},
@@ -114,6 +116,23 @@ func TestEvaluateStructuredBrowserAndFilesystem(t *testing.T) {
 		if d.Action != tc.want || d.RuleID != tc.ruleID || (tc.want == ActionPrompt && (d.Remember == nil || (tc.args["path"] == extFile && !strings.Contains(d.Details, filepath.ToSlash(extFile))))) {
 			t.Fatalf("fs %s %s=%+v", tc.mode, tc.tool, d)
 		}
+	}
+	for _, raw := range []string{
+		fmt.Sprintf(`{"path":%q,"Path":"."}`, otherFile),
+		fmt.Sprintf(`{"path":%q,"path":"."}`, otherFile),
+		fmt.Sprintf(`{"path":%q,}`, otherFile),
+		`{'path':'/etc/passwd'}`,
+		`{}`,
+	} {
+		for _, mode := range []config.AgentApprovalMode{config.AgentApprovalAsk, config.AgentApprovalWrite, config.AgentApprovalFullAccess} {
+			d := Evaluate(Request{Mode: mode, ProjectID: "proj-fs", Workspace: project, ToolName: "read", Arguments: raw, Descriptor: fsDesc})
+			if d.Action != ActionDeny || d.RuleID != "invalid_filesystem_read_arguments" || d.Risk != RiskHigh {
+				t.Fatalf("fail-closed mode=%s raw=%s got=%+v", mode, raw, d)
+			}
+		}
+	}
+	if d := Evaluate(Request{Mode: config.AgentApprovalWrite, ProjectID: "proj-fs", Workspace: "", ToolName: "read", Arguments: `{"path":"in.md"}`, Descriptor: fsDesc}); d.Action != ActionDeny || d.RuleID != "invalid_filesystem_read_arguments" {
+		t.Fatalf("empty workspace must fail closed, got=%+v", d)
 	}
 }
 
@@ -162,11 +181,23 @@ func TestEvaluateBashModeMatrixAndStaticAnalysis(t *testing.T) {
 			t.Fatalf("awk mode=%s got=%+v", mode, d)
 		}
 	}
-	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, pyCmd, nil, nil); d.Action != ActionAllow || d.Risk != RiskMedium {
-		t.Fatalf("write py got=%+v", d)
+	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, pyCmd, nil, nil); d.Action != ActionPrompt || d.RuleID != "bash_unlisted_command" || d.Remember != nil {
+		t.Fatalf("write py must prompt without reusable rule, got=%+v", d)
+	}
+	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, `python3 -c "import os, urllib.request; print(os.listdir('/'))"`, nil, nil); d.Action != ActionPrompt || d.Remember != nil {
+		t.Fatalf("write python3 -c must prompt, got=%+v", d)
+	}
+	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, `python -c "print(1)"`, nil, nil); d.Action != ActionPrompt || d.Remember != nil {
+		t.Fatalf("write python -c must prompt, got=%+v", d)
 	}
 	if d := evalShell(textWS, "bash", "", config.AgentApprovalAsk, pyCmd, nil, nil); d.Action != ActionPrompt {
 		t.Fatalf("ask py got=%+v", d)
+	}
+	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, "python3 --version", nil, nil); d.Action != ActionAllow || d.Risk != RiskLow {
+		t.Fatalf("write python3 --version got=%+v", d)
+	}
+	if d := evalShell(textWS, "bash", "", config.AgentApprovalFullAccess, `python3 -c "print(1)"`, nil, nil); d.Action != ActionAllow {
+		t.Fatalf("full access python3 -c got=%+v", d)
 	}
 	if d := evalShell(ws, "bash", "windows", config.AgentApprovalAsk, `rg -n "TODO" .`, nil, nil); d.Action != ActionAllow || d.RuleID != "bash_safe_read" {
 		t.Fatalf("bash on windows=%+v", d)
