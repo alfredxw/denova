@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"denova/config"
+	agentattachment "denova/internal/agents/attachment"
 	agentchat "denova/internal/agents/chat"
 	"denova/internal/agents/conversation"
 	"denova/internal/agents/conversationconfig"
@@ -266,11 +268,51 @@ func TestRuntimeBindingPermissionsNativeAndHistoryCompaction(t *testing.T) {
 	t.Run("PermissionsNativeObserverAndFailureKeys", func(t *testing.T) {
 		roSel := config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "m1", Sandbox: config.CodexReadOnly}}
 		ws := t.TempDir()
+		extDir := t.TempDir()
+		insideFile, attachedFile, secretFile := filepath.Join(ws, "in.md"), filepath.Join(extDir, "attached.md"), filepath.Join(extDir, "secret.md")
+		must(t, os.WriteFile(insideFile, []byte("inside"), 0o600))
+		must(t, os.WriteFile(attachedFile, []byte("attached"), 0o600))
+		must(t, os.WriteFile(secretFile, []byte("top-secret"), 0o600))
+		readDesc := agenttool.ToolDescriptor{Capability: config.AgentToolFilesystemRead, Source: agenttool.ToolSourceRead, MutationScope: agenttool.ToolMutationNone}
 		if HostPermissionError(roSel, "p1", ws, ToolCall{Name: "write", Arguments: json.RawMessage(`{"path":"a.md"}`)}, agenttool.ToolDescriptor{Capability: "workspace", MutationScope: agenttool.ToolMutationWorkspace}, nil) == "" {
 			t.Fatal("CodexReadOnly must block workspace mutation")
 		}
 		if reason := HostPermissionError(roSel, "p1", ws, ToolCall{Name: "todo", Arguments: json.RawMessage(`{}`)}, agenttool.ToolDescriptor{Capability: "todo", MutationScope: agenttool.ToolMutationSession}, nil); reason != "" {
 			t.Fatalf("session todo blocked: %s", reason)
+		}
+		for _, sel := range []config.RuntimeSelection{
+			roSel,
+			{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "m1", Sandbox: config.CodexWorkspaceWrite}},
+			{Kind: config.RuntimeCodex},
+			{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "sonnet"}},
+			{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-4"}},
+			{Kind: config.RuntimeAntigravity, Antigravity: &config.AntigravityRuntimeSettings{Model: "gemini"}},
+		} {
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(`{"path":"in.md"}`)}, readDesc, nil); reason != "" {
+				t.Fatalf("runtime %s blocked project read: %s", sel.Kind, reason)
+			}
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, attachedFile))}, readDesc, []agentschema.Attachment{{RuntimePath: attachedFile}}); reason != "" {
+				t.Fatalf("runtime %s blocked attached read: %s", sel.Kind, reason)
+			}
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(`{"path":"skill://demo/SKILL.md"}`)}, readDesc, nil); reason != "" {
+				t.Fatalf("runtime %s blocked resource URI read: %s", sel.Kind, reason)
+			}
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, secretFile))}, readDesc, nil); reason == "" {
+				t.Fatalf("runtime %s allowed unattached external read", sel.Kind)
+			}
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q,"Path":"."}`, secretFile))}, readDesc, nil); reason == "" {
+				t.Fatalf("runtime %s allowed case-folded read bypass", sel.Kind)
+			}
+			if reason := HostPermissionError(sel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q,}`, secretFile))}, readDesc, nil); reason == "" {
+				t.Fatalf("runtime %s allowed malformed JSON read bypass", sel.Kind)
+			}
+		}
+		fullSel := config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "m1", Sandbox: config.CodexFullAccess}}
+		if reason := HostPermissionError(fullSel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, secretFile))}, readDesc, nil); reason != "" {
+			t.Fatalf("CodexFullAccess blocked external read: %s", reason)
+		}
+		if reason := HostPermissionError(fullSel, "p1", ws, ToolCall{Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q,"Path":"."}`, secretFile))}, readDesc, nil); reason == "" {
+			t.Fatal("CodexFullAccess allowed case-folded read bypass")
 		}
 		var emitted []agentrun.Event
 		host := &stubHost{
@@ -385,4 +427,60 @@ func TestRuntimeBindingPermissionsNativeAndHistoryCompaction(t *testing.T) {
 			t.Fatalf("MaintenanceObserver completed=%v err=%v", obs.Completed, err)
 		}
 	})
+}
+
+func TestServiceExternalHostReadBoundary(t *testing.T) {
+	const pngURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKX0AAAAASUVORK5CYII="
+	extDir := t.TempDir()
+	secret := filepath.Join(extDir, "secret.md")
+	must(t, os.WriteFile(secret, []byte("NEVER_LEAK_SECRET\n"), 0o600))
+
+	cases := []struct {
+		name      string
+		selection config.RuntimeSelection
+	}{
+		{"claude", config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "sonnet"}}},
+		{"antigravity", config.RuntimeSelection{Kind: config.RuntimeAntigravity, Antigravity: &config.AntigravityRuntimeSettings{Model: "gemini"}}},
+		{"grok", config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-4"}}},
+		{"codex_readonly", config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model", Sandbox: config.CodexReadOnly}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, req, workspace := operationFixture(t)
+			must(t, os.WriteFile(filepath.Join(workspace, "in.md"), []byte("project-ok\n"), 0o600))
+			files := mustV(agentattachment.Materialize(req.AttachmentRoot, agentattachment.SessionScope(req.Session.ID), req.CommandID, []agentattachment.Upload{{Name: "ref.png", DataURL: pngURL}}))(t)
+			attached := files[0].RuntimePath
+			sel := tc.selection
+			saved := mustV(req.Session.SetRuntimeConfig(conversationconfig.Config{AgentKind: config.AgentKindGeneral, Runtime: &sel}, req.Revision))(t)
+			req.Revision = saved.Revision
+			req.Input.Selection = sel
+			req.Input.Attachments = files
+			req.Adapter = adapterFunc(func(ctx context.Context, _ Input, host Host) (Result, error) {
+				if res, err := host.CallTool(ctx, ToolCall{ID: "r-in", Name: "read", Arguments: json.RawMessage(`{"path":"in.md"}`)}); err != nil || !res.Success || !strings.Contains(res.Text, "project-ok") {
+					t.Fatalf("project read failed: %+v err=%v", res, err)
+				}
+				if res, err := host.CallTool(ctx, ToolCall{ID: "r-att", Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, attached))}); err != nil || !res.Success {
+					t.Fatalf("attached read failed: %+v err=%v", res, err)
+				}
+				for idx, raw := range []string{
+					fmt.Sprintf(`{"path":%q}`, secret),
+					fmt.Sprintf(`{"path":%q,"Path":"."}`, secret),
+					fmt.Sprintf(`{"path":%q,}`, secret),
+				} {
+					res, err := host.CallTool(ctx, ToolCall{ID: fmt.Sprintf("r-block-%d", idx), Name: "read", Arguments: json.RawMessage(raw)})
+					if err != nil {
+						t.Fatalf("blocked read returned transport err: %v", err)
+					}
+					if res.Success || strings.Contains(res.Text, "NEVER_LEAK_SECRET") {
+						t.Fatalf("external read bypass succeeded for %s raw=%s res=%+v", tc.name, raw, res)
+					}
+				}
+				return Result{Text: "done", Settled: true}, nil
+			})
+			op := mustV(svc.Start(t.Context(), req))(t)
+			if out := op.Wait(t.Context()); out.Status != agentrun.OutcomeCompleted {
+				t.Fatalf("Wait = %+v", out)
+			}
+		})
+	}
 }

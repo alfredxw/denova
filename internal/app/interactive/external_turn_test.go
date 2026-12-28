@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -348,5 +349,67 @@ func TestExternalGameStreamingSteeringCancellationConvergenceAndCheckpoints(t *t
 	}
 	if matches, _ := filepath.Glob(filepath.Join(cacheRoot, "*", "binding.json")); len(matches) != 0 {
 		t.Fatalf("binding.json not invalidated: %v", matches)
+	}
+}
+
+func TestExternalGameHostReadBoundary(t *testing.T) {
+	const pngURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKX0AAAAASUVORK5CYII="
+	extDir := t.TempDir()
+	secret := filepath.Join(extDir, "secret.md")
+	if err := os.WriteFile(secret, []byte("GAME_SECRET_MUST_NOT_LEAK\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sel  config.RuntimeSelection
+	}{
+		{"claude", config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "sonnet"}}},
+		{"antigravity", config.RuntimeSelection{Kind: config.RuntimeAntigravity, Antigravity: &config.AntigravityRuntimeSettings{Model: "gemini"}}},
+		{"grok", config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-4"}}},
+		{"codex_workspace_write", config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "codex", Sandbox: config.CodexWorkspaceWrite}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, story, cfg := externalGameFixture(t)
+			if err := os.WriteFile(filepath.Join(cfg.Workspace, "note.md"), []byte("workspace-game-ok\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			files := ok(attachment.Materialize(cfg.ProjectStoreDir, attachment.StoryScope(story), "game-read-"+tc.name, []attachment.Upload{{Name: "clue.png", DataURL: pngURL}}))(t)
+			attached := files[0].RuntimePath
+			sel := tc.sel
+			cfg.ActiveAgentRuntime = &sel
+			turn := externalGameForTest(t, store, story, cfg, agentchat.ChatRequest{
+				CommandID:     "game-read-" + tc.name,
+				Message:       "Inspect clues.",
+				AttachedFiles: files,
+			}, gameAdapterFunc(func(ctx context.Context, _ external.Input, host external.Host) (external.Result, error) {
+				if res, err := host.CallTool(ctx, external.ToolCall{ID: "g-in", Name: "read", Arguments: json.RawMessage(`{"path":"note.md"}`)}); err != nil || !res.Success || !strings.Contains(res.Text, "workspace-game-ok") {
+					t.Fatalf("project read failed: %+v err=%v", res, err)
+				}
+				if res, err := host.CallTool(ctx, external.ToolCall{ID: "g-att", Name: "read", Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, attached))}); err != nil || !res.Success {
+					t.Fatalf("attached read failed: %+v err=%v", res, err)
+				}
+				for idx, raw := range []string{
+					fmt.Sprintf(`{"path":%q}`, secret),
+					fmt.Sprintf(`{"path":%q,"Path":"."}`, secret),
+					fmt.Sprintf(`{"path":%q,}`, secret),
+				} {
+					res, err := host.CallTool(ctx, external.ToolCall{ID: fmt.Sprintf("g-block-%d", idx), Name: "read", Arguments: json.RawMessage(raw)})
+					if err != nil {
+						t.Fatalf("blocked game read returned transport err: %v", err)
+					}
+					if res.Success || strings.Contains(res.Text, "GAME_SECRET_MUST_NOT_LEAK") {
+						t.Fatalf("game external read bypass succeeded for %s raw=%s res=%+v", tc.name, raw, res)
+					}
+				}
+				_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "You inspect the room."}})
+				gameHostCall(t, ctx, host, "state", "submit_interactive_turn", gameStateArgs)
+				gameHostCall(t, ctx, host, "choices", "submit_interactive_turn", `{"choices":["Enter","Observe","Listen","Inspect","Wait"]}`)
+				return external.Result{}, ctx.Err()
+			}))
+			if out := turn.Wait(t.Context()); out.Status != agentrun.OutcomeCompleted {
+				t.Fatalf("turn(%s) outcome = %+v", tc.name, out)
+			}
+		})
 	}
 }

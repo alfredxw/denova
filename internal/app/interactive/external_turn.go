@@ -492,26 +492,39 @@ func (turn *ExternalTurn) invokeTool(ctx context.Context, call external.ToolCall
 	turn.send(agentrun.Event{Type: "tool_call", Data: map[string]any{"id": execID, "name": call.Name, "args": string(call.Arguments), "tool_presentation": def.Descriptor.Presentation}})
 	var result agentschema.ToolResult
 	var callErr error
-	files := append([]agentschema.Attachment(nil), turn.config.Request.AttachedFiles...)
-	for _, g := range turn.config.Guidance {
-		files = append(files, g.AttachedFiles...)
-	}
-	if reason := external.HostPermissionError(*turn.config.Config.ActiveAgentRuntime, turn.config.Config.ProjectID, c.workspace, call, def.Descriptor, files); reason != "" {
-		result = agenttool.ToolErrorResult(reason, i18n.New(turn.config.Config.Language).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
-	} else {
-		out, err := toolruntime.InvokeHostTool(ctx, policy, ident, def, string(call.Arguments))
-		result, callErr = out.Result, err
-		if callErr != nil && out.Invocation == toolruntime.HostToolNotInvoked {
-			result = agenttool.ToolErrorResult("Tool execution did not start. No tool side effects occurred.", i18n.New(turn.config.Config.Language).T("agentRuntime.toolNotExecuted"))
-		}
-	}
-	if callErr != nil && result.ModelContent == "" {
-		return external.ToolResult{}, callErr
-	}
 	noCancel := context.WithoutCancel(ctx)
 	info, err := def.Tool.Info(noCancel)
 	if err != nil {
 		return external.ToolResult{}, err
+	}
+	files := append([]agentschema.Attachment(nil), turn.config.Request.AttachedFiles...)
+	for _, g := range turn.config.Guidance {
+		files = append(files, g.AttachedFiles...)
+	}
+	var selection config.RuntimeSelection
+	if turn.config.Config.ActiveAgentRuntime != nil {
+		selection = *turn.config.Config.ActiveAgentRuntime
+	}
+	normalizedCall, normErr := external.NormalizeHostToolCall(info, call)
+	if normErr != nil {
+		result = agenttool.ToolErrorResult("Invalid tool arguments: "+normErr.Error(), i18n.New(turn.config.Config.Language).T("agentRuntime.toolNotExecuted"))
+	} else {
+		executionCall, artifactPath := external.ProjectArtifactRead(ctx, c.ToolArtifactStore(), normalizedCall)
+		if artifactPath != "" {
+			files = append(files, agentschema.Attachment{RuntimePath: artifactPath})
+		}
+		if reason := external.HostPermissionError(selection, turn.config.Config.ProjectID, c.workspace, executionCall, def.Descriptor, files); reason != "" {
+			result = agenttool.ToolErrorResult(reason, i18n.New(turn.config.Config.Language).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
+		} else {
+			out, err := toolruntime.InvokeHostTool(ctx, policy, ident, def, string(executionCall.Arguments))
+			result, callErr = out.Result, err
+			if callErr != nil && out.Invocation == toolruntime.HostToolNotInvoked {
+				result = agenttool.ToolErrorResult("Tool execution did not start. No tool side effects occurred.", i18n.New(turn.config.Config.Language).T("agentRuntime.toolNotExecuted"))
+			}
+		}
+	}
+	if callErr != nil && result.ModelContent == "" {
+		return external.ToolResult{}, callErr
 	}
 	processed, err := publicresult.Standard(publicresult.Policy{MaxBytes: policy.ToolResultMaxBytes}).Process(noCancel, publicresult.ToolResultProcessRequest{
 		ToolName: call.Name, Arguments: string(call.Arguments), ExecutionID: execID, ProviderCallID: call.ID,

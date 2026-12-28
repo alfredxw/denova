@@ -565,12 +565,17 @@ func (op *Operation) invoke(ctx context.Context, call ToolCall, tool preparedToo
 	var result agentschema.ToolResult
 	var callErr error
 	var invocation toolruntime.HostToolInvocation
-	executionCall, artifactPath := op.projectArtifactRead(ctx, call)
-	if reason := op.hostPermissionError(executionCall, tool, artifactPath); reason != "" {
-		result = sdktool.ToolErrorResult(reason, i18n.New(op.request.Locale).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
+	normalizedCall, normErr := NormalizeHostToolCall(tool.snapshot.Info, call)
+	if normErr != nil {
+		result = sdktool.ToolErrorResult("Invalid tool arguments: "+normErr.Error(), i18n.New(op.request.Locale).T("agentRuntime.toolNotExecuted"))
 	} else {
-		outcome, err := toolruntime.InvokeHostTool(ctx, op.request.ToolPolicy, identity, tool.definition, string(executionCall.Arguments))
-		result, invocation, callErr = outcome.Result, outcome.Invocation, err
+		executionCall, artifactPath := ProjectArtifactRead(ctx, op.request.Session.ToolArtifactStore(), normalizedCall)
+		if reason := op.hostPermissionError(executionCall, tool, artifactPath); reason != "" {
+			result = sdktool.ToolErrorResult(reason, i18n.New(op.request.Locale).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
+		} else {
+			outcome, err := toolruntime.InvokeHostTool(ctx, op.request.ToolPolicy, identity, tool.definition, string(executionCall.Arguments))
+			result, invocation, callErr = outcome.Result, outcome.Invocation, err
+		}
 	}
 	if callErr != nil {
 		if invocation == toolruntime.HostToolNotInvoked {
@@ -622,8 +627,26 @@ func (op *Operation) invoke(ctx context.Context, call ToolCall, tool preparedToo
 	return ToolResult{Text: finished.Result, Success: finished.Success, Images: images}, callErr
 }
 
-func (op *Operation) projectArtifactRead(ctx context.Context, call ToolCall) (ToolCall, string) {
-	resolver, ok := op.request.Session.ToolArtifactStore().(sdktool.ToolArtifactPathResolver)
+// NormalizeHostToolCall validates and canonicalizes external tool arguments once
+// so permission checks and tool execution observe the exact same JSON payload.
+func NormalizeHostToolCall(info *agentschema.ToolInfo, call ToolCall) (ToolCall, error) {
+	raw := strings.TrimSpace(string(call.Arguments))
+	if raw == "" {
+		raw = "{}"
+	}
+	normalized, err := sdktool.NormalizeToolArguments(info, raw)
+	if err != nil {
+		return ToolCall{}, err
+	}
+	call.Arguments = json.RawMessage(normalized)
+	return call, nil
+}
+
+// ProjectArtifactRead rewrites a canonical read call targeting a session tool
+// artifact URI into its resolved runtime path so both authorization and
+// execution treat it as an explicit session artifact read.
+func ProjectArtifactRead(ctx context.Context, store sdktool.ToolArtifactStore, call ToolCall) (ToolCall, string) {
+	resolver, ok := store.(sdktool.ToolArtifactPathResolver)
 	if call.Name != "read" || !ok {
 		return call, ""
 	}
@@ -665,31 +688,57 @@ func (op *Operation) hostPermissionError(call ToolCall, tool preparedTool, artif
 	return HostPermissionError(op.request.Input.Selection, op.request.ProjectID, op.request.ToolPolicy.Workspace, call, tool.definition.Descriptor, files)
 }
 
+// HostPermissionError enforces host-side execution boundaries for external
+// runtimes: Codex enforces its configured sandbox mode across all host tools,
+// while all other external runtimes keep host filesystem reads confined to the
+// current Project, explicit attachments, session tool artifacts, and read-only
+// resource URIs.
 func HostPermissionError(selection config.RuntimeSelection, projectID, workspace string, call ToolCall, descriptor sdktool.ToolDescriptor, files []agentschema.Attachment) string {
-	if selection.Kind != config.RuntimeCodex || selection.Codex == nil || (descriptor.Capability == "todo" && descriptor.MutationScope == sdktool.ToolMutationSession) {
+	if descriptor.Capability == "todo" && descriptor.MutationScope == sdktool.ToolMutationSession {
 		return ""
 	}
-	sandbox := selection.Codex.EffectiveSandbox()
-	mode := cmp.Or(map[config.CodexSandbox]config.AgentApprovalMode{config.CodexFullAccess: config.AgentApprovalFullAccess, config.CodexReadOnly: config.AgentApprovalAsk}[sandbox], config.AgentApprovalWrite)
 	attachments := make([]string, len(files))
 	for i, f := range files {
 		attachments[i] = cmp.Or(f.RuntimePath, f.Path)
 	}
-	decision := toolapproval.Evaluate(toolapproval.Request{
-		Mode: mode, ProjectID: projectID, Workspace: workspace,
-		ToolName: call.Name, Arguments: string(call.Arguments), Descriptor: descriptor, AttachmentPaths: attachments,
-	})
-	denied := decision.Action != toolapproval.ActionAllow
-	if sandbox == config.CodexReadOnly {
-		if descriptor.Source == sdktool.ToolSourceShell {
-			denied = denied || decision.Risk != toolapproval.RiskLow
-		} else {
-			denied = denied || descriptor.MutationScope != sdktool.ToolMutationNone
+	if selection.Kind == config.RuntimeCodex {
+		sandbox := config.CodexWorkspaceWrite
+		if selection.Codex != nil {
+			sandbox = selection.Codex.EffectiveSandbox()
 		}
+		mode := cmp.Or(map[config.CodexSandbox]config.AgentApprovalMode{
+			config.CodexFullAccess: config.AgentApprovalFullAccess,
+			config.CodexReadOnly:   config.AgentApprovalAsk,
+		}[sandbox], config.AgentApprovalWrite)
+		decision := toolapproval.Evaluate(toolapproval.Request{
+			Mode: mode, ProjectID: projectID, Workspace: workspace,
+			ToolName: call.Name, Arguments: string(call.Arguments), Descriptor: descriptor, AttachmentPaths: attachments,
+		})
+		denied := decision.Action != toolapproval.ActionAllow
+		if sandbox == config.CodexReadOnly {
+			if descriptor.Source == sdktool.ToolSourceShell {
+				denied = denied || decision.Risk != toolapproval.RiskLow
+			} else {
+				denied = denied || descriptor.MutationScope != sdktool.ToolMutationNone
+			}
+		}
+		if !denied {
+			return ""
+		}
+		slog.Info("External host tool blocked by execution permissions", "project_id", projectID, "tool", call.Name, "sandbox", sandbox, "rule", decision.RuleID)
+		return fmt.Sprintf("Tool %s is blocked by the selected %s execution permissions (rule: %s). The user can change permissions in the conversation before retrying.", call.Name, sandbox, decision.RuleID)
 	}
-	if !denied {
+	if descriptor.Capability != config.AgentToolFilesystemRead {
 		return ""
 	}
-	slog.Info("External host tool blocked by execution permissions", "project_id", projectID, "tool", call.Name, "sandbox", sandbox, "rule", decision.RuleID)
-	return fmt.Sprintf("Tool %s is blocked by the selected %s execution permissions (rule: %s). The user can change permissions in the conversation before retrying.", call.Name, sandbox, decision.RuleID)
+	decision := toolapproval.Evaluate(toolapproval.Request{
+		Mode: config.AgentApprovalWrite, ProjectID: projectID, Workspace: workspace,
+		ToolName: call.Name, Arguments: string(call.Arguments), Descriptor: descriptor, AttachmentPaths: attachments,
+	})
+	if decision.Action == toolapproval.ActionAllow {
+		return ""
+	}
+	runtimeLabel := cmp.Or(string(selection.Kind), "external runtime")
+	slog.Info("External host tool blocked by workspace read boundary", "project_id", projectID, "runtime", runtimeLabel, "tool", call.Name, "rule", decision.RuleID)
+	return fmt.Sprintf("Tool %s is blocked outside the current Project boundary for %s (rule: %s). Only Project files, explicitly attached files, session tool artifacts, and read-only resource URIs are accessible via the host read tool.", call.Name, runtimeLabel, decision.RuleID)
 }
