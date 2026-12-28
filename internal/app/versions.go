@@ -13,7 +13,6 @@ import (
 	"denova/config"
 	agentmodeltask "denova/internal/agents/modeltask"
 	"denova/internal/agents/session"
-	projectfilesapp "denova/internal/app/projectfiles"
 	appsettings "denova/internal/app/settings"
 	"denova/internal/book"
 )
@@ -33,29 +32,24 @@ type versionSummaryResources struct {
 	settings       book.VersionAutoSettings
 }
 
-func (a *App) ProjectFileMutationVersioning(projectID, workspace, stateRoot string) projectfilesapp.MutationVersioning {
-	fallback := projectfilesapp.MutationVersioning{Settings: book.DefaultVersionAutoSettings()}
+func (a *App) ProjectVersionAutoSettings(projectID, workspace, stateRoot string) book.VersionAutoSettings {
+	fallback := book.DefaultVersionAutoSettings()
 	if a == nil || strings.TrimSpace(projectID) == "" {
 		return fallback
 	}
-	a.mu.RLock()
-	if a.cfg == nil {
-		a.mu.RUnlock()
+	cfg, ok := a.configCopy()
+	if !ok {
 		return fallback
 	}
-	cfg := *a.cfg
-	if a.versionService != nil && a.cfg.ProjectID == projectID && filepath.Clean(a.workspace) == filepath.Clean(workspace) {
-		versioning := projectfilesapp.MutationVersioning{Service: a.versionService, Settings: versionAutoSettingsForConfig(a.cfg)}
-		a.mu.RUnlock()
-		return versioning
+	if strings.TrimSpace(cfg.DataDir()) == "" {
+		return versionAutoSettingsForConfig(&cfg)
 	}
-	a.mu.RUnlock()
 	refreshed, err := appsettings.RefreshProject(cfg, workspace, stateRoot)
 	if err != nil {
 		slog.WarnContext(context.Background(), "[app/projectfiles] failed to load Project version settings; using runtime defaults", "project_id", projectID, "workspace", workspace, "error", err)
 		return fallback
 	}
-	return projectfilesapp.MutationVersioning{Settings: versionAutoSettingsForConfig(&refreshed)}
+	return versionAutoSettingsForConfig(&refreshed)
 }
 
 func versionAutoSettingsForConfig(cfg *config.Config) book.VersionAutoSettings {

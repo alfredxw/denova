@@ -142,25 +142,36 @@ func (t *AcceptedTurn) Wait(ctx context.Context) agentrun.Outcome {
 	t.deferredDone = nil
 	t.mutationMu.Unlock()
 	if (outputCommitted || t.accepted.IsExternal()) && len(mutations) > 0 && t.service.host != nil {
-		t.service.host.OnVerifiedMutations(postCtx, "agent_chat_post_run", t.runtime.VersionService, t.runtime.Config, mutations, verification)
+		t.service.host.OnVerifiedMutations(postCtx, "agent_chat_post_run", t.runtime.Config, mutations, verification)
 	}
-	if t.checkpointHandle != nil && t.runtime.VersionService != nil {
-		touched := make([]string, 0, len(mutations))
-		for _, m := range mutations {
-			if p := strings.TrimSpace(m.Target); p != "" {
-				touched = append(touched, p)
+	if t.checkpointHandle != nil {
+		verSvc := t.runtime.VersionService
+		if t.service != nil && t.service.host != nil {
+			if resolved, err := t.service.host.ProjectVersionService(binding.ProjectID); err == nil {
+				verSvc = resolved
+			} else {
+				slog.WarnContext(ctx, "[app/agentchat] resolve shared Project version service for finish checkpoint failed", "project_id", binding.ProjectID, "run_id", t.checkpointHandle.RunID, "error", err)
+				verSvc = nil
 			}
 		}
-		finishCtx := context.WithoutCancel(ctx)
-		if entry, cpErr := withOptionalReadLock(finishCtx, t.runtime.Workspace, t.runtime.ProjectStore, func() (*book.VersionEntry, error) {
-			return t.runtime.VersionService.FinishTurnCheckpoint(finishCtx, *t.checkpointHandle, touched)
-		}); cpErr != nil {
-			slog.WarnContext(ctx, "[app/agentchat] finish turn checkpoint failed", "project_id", binding.ProjectID, "run_id", t.checkpointHandle.RunID, "error", cpErr)
-		} else if entry != nil && t.emit != nil {
-			t.emit(agentrun.Event{Type: "snapshot_updated", Data: map[string]any{
-				"project_id": binding.ProjectID, "session_id": binding.SessionID, "run_id": entry.RunID,
-				"action": "snapshot_updated", "paths": entry.ChangedPaths, "snapshot": entry,
-			}})
+		if verSvc != nil {
+			touched := make([]string, 0, len(mutations))
+			for _, m := range mutations {
+				if p := strings.TrimSpace(m.Target); p != "" {
+					touched = append(touched, p)
+				}
+			}
+			finishCtx := context.WithoutCancel(ctx)
+			if entry, cpErr := withOptionalReadLock(finishCtx, t.runtime.Workspace, t.runtime.ProjectStore, func() (*book.VersionEntry, error) {
+				return verSvc.FinishTurnCheckpoint(finishCtx, *t.checkpointHandle, touched)
+			}); cpErr != nil {
+				slog.WarnContext(ctx, "[app/agentchat] finish turn checkpoint failed", "project_id", binding.ProjectID, "run_id", t.checkpointHandle.RunID, "error", cpErr)
+			} else if entry != nil && t.emit != nil {
+				t.emit(agentrun.Event{Type: "snapshot_updated", Data: map[string]any{
+					"project_id": binding.ProjectID, "session_id": binding.SessionID, "run_id": entry.RunID,
+					"action": "snapshot_updated", "paths": entry.ChangedPaths, "snapshot": entry,
+				}})
+			}
 		}
 	}
 	if doneEvent != nil && t.emit != nil {
@@ -414,7 +425,7 @@ func (s *Service) prepareCommandExecution(ctx context.Context, active *run, requ
 	}
 	options := conversationapp.BindReviewFeedback(startOptions(active, built.Composition, func(mutations []agenttool.Mutation, verification agenttool.Verification) {
 		if s.host != nil {
-			s.host.OnVerifiedMutations(context.WithoutCancel(ctx), "agent_chat_post_run", runtime.VersionService, runtime.Config, mutations, verification)
+			s.host.OnVerifiedMutations(context.WithoutCancel(ctx), "agent_chat_post_run", runtime.Config, mutations, verification)
 		}
 	}), runtime, resolved)
 	return agentexecution.Cycle{Definition: built.Definition, Conversation: conversationapp.ProjectConversation(runtime, resolved), BookService: runtime.BookService, Request: resolved, Options: options}, nil
@@ -696,6 +707,13 @@ func (s *Service) rejectDeferredRun(active *run, err error) {
 }
 
 func (s *Service) prepareHost(ctx context.Context, rt conversationapp.Runtime, req chatagent.ChatRequest, policy TurnPolicy) (conversationapp.Runtime, chatagent.ChatRequest, agents.AgentHostCapabilities, error) {
+	if s.host != nil {
+		verSvc, err := s.host.ProjectVersionService(rt.ProjectID)
+		if err != nil {
+			return conversationapp.Runtime{}, req, agents.AgentHostCapabilities{}, fmt.Errorf("resolve shared Project version service: %w", err)
+		}
+		rt.VersionService = verSvc
+	}
 	runtime, resolved, err := conversationapp.Prepare(ctx, rt, req)
 	if err != nil {
 		return conversationapp.Runtime{}, resolved, agents.AgentHostCapabilities{}, err

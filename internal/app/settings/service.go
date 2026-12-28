@@ -35,7 +35,7 @@ type Runtime struct {
 
 type Host interface {
 	SettingsRuntime(Target) (Runtime, error)
-	ApplySettings(config.LayeredSettings, config.SettingsLayer)
+	ApplySettings(Target, config.LayeredSettings, config.SettingsLayer)
 }
 
 type Service struct{ host Host }
@@ -214,7 +214,7 @@ func (s *Service) refresh(target Target, layer config.SettingsLayer) (config.Lay
 		return config.LayeredSettings{}, err
 	}
 	if s != nil && s.host != nil {
-		s.host.ApplySettings(layered, layer)
+		s.host.ApplySettings(target, layered, layer)
 	}
 	return layered, nil
 }

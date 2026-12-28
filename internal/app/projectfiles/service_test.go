@@ -437,6 +437,58 @@ func TestServiceSearchAndReplaceIsolateBookManagedStructuredStores(t *testing.T)
 	})
 }
 
+type stubVersionSettingsProvider struct {
+	settings map[string]book.VersionAutoSettings
+	calls    []string
+}
+
+func (p *stubVersionSettingsProvider) ProjectVersionAutoSettings(projectID, _, _ string) book.VersionAutoSettings {
+	p.calls = append(p.calls, projectID)
+	if s, ok := p.settings[projectID]; ok {
+		return s
+	}
+	return book.DefaultVersionAutoSettings()
+}
+
+func TestConfigureAutoVersionOnlyTouchesOpenProjects(t *testing.T) {
+	root := t.TempDir()
+	ws1, ws2 := filepath.Join(root, "book-1"), filepath.Join(root, "book-2")
+	mustOK(t, os.MkdirAll(ws1, 0o755))
+	mustOK(t, os.MkdirAll(ws2, 0o755))
+	reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
+	rec1 := must(reg.Add(ws1, projectdomain.TypeBook, "Book 1"))(t)
+	rec2 := must(reg.Add(ws2, projectdomain.TypeBook, "Book 2"))(t)
+	_ = must(reg.EnsureStore(rec1))(t)
+	_ = must(reg.EnsureStore(rec2))(t)
+
+	provider := &stubVersionSettingsProvider{settings: map[string]book.VersionAutoSettings{
+		rec1.ID: {TimedEnabled: true, TimedIntervalMinutes: 10},
+		rec2.ID: {TimedEnabled: true, TimedIntervalMinutes: 10},
+	}}
+	svc := NewServiceWithVersioning(reg, provider)
+	t.Cleanup(svc.Close)
+
+	// Open only Book 1; Book 2 stays unvisited.
+	res1 := must(svc.ProjectVersions(rec1.ID))(t)
+	provider.calls = nil
+	provider.settings[rec1.ID] = book.VersionAutoSettings{TimedEnabled: false, TimedIntervalMinutes: 30}
+
+	svc.ConfigureAutoVersion(rec2.ID)
+	if len(provider.calls) != 0 {
+		t.Fatalf("ConfigureAutoVersion lazily opened unvisited project: calls=%v", provider.calls)
+	}
+	svc.ConfigureAllAutoVersions()
+	if !slices.Equal(provider.calls, []string{rec1.ID}) {
+		t.Fatalf("ConfigureAllAutoVersions calls = %v, want [%s]", provider.calls, rec1.ID)
+	}
+	if _, ok := svc.versions.lookup(rec2.ID); ok {
+		t.Fatal("Book 2 should remain unopened after ConfigureAllAutoVersions")
+	}
+	if got := must(svc.ProjectVersions(rec1.ID))(t).VersionService; got != res1.VersionService {
+		t.Fatalf("Book 1 VersionService replaced unexpectedly: got=%p want=%p", got, res1.VersionService)
+	}
+}
+
 func newProjectFilesTest(t *testing.T, kind projectdomain.Type, opts ...ServiceOption) (*Service, string, string) {
 	t.Helper()
 	root := t.TempDir()

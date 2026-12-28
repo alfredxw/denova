@@ -66,7 +66,7 @@ func (h testHost) AgentEngines() *agentruntime.Engines                      { re
 func (testHost) BaseRuntime() (config.Config, *agentexecution.Runtime)      { return config.Config{}, nil }
 func (testHost) ProjectVersionService(string) (*book.VersionService, error) { return nil, nil }
 func (testHost) CurrentWorkspace() string                                   { return "" }
-func (testHost) OnVerifiedMutations(context.Context, string, *book.VersionService, config.Config, []agenttool.Mutation, agenttool.Verification) {
+func (testHost) OnVerifiedMutations(context.Context, string, config.Config, []agenttool.Mutation, agenttool.Verification) {
 }
 func (testHost) PageInstructions(context.Context, string, string, string) (string, error) {
 	return "Create content in the current page.", nil

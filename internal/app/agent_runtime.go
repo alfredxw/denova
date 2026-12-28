@@ -384,12 +384,18 @@ func (a *App) sessionCanonicalInput(ctx context.Context, req agentexecution.Cano
 				verSvc = res.VersionService
 			}
 		} else {
+			var fallbackID string
 			a.mu.RLock()
 			if a.cfg != nil {
 				stateRoot = a.cfg.ProjectStoreDir
+				fallbackID = strings.TrimSpace(a.cfg.ProjectID)
 			}
-			verSvc = a.versionService
 			a.mu.RUnlock()
+			if fallbackID != "" {
+				if res, err := a.ProjectFiles().ProjectVersions(fallbackID); err == nil {
+					verSvc = res.VersionService
+				}
+			}
 		}
 		if err := reviewapp.Resolve(ctx, reviewapp.Runtime{
 			Workspace: ws, StateRoot: stateRoot, SessionID: req.Binding.SessionID,

@@ -39,7 +39,6 @@ type runtimeState struct {
 	interactive      *interactive.Store
 	sessionStore     *session.Store
 	session          *session.Session
-	versionService   *book.VersionService
 }
 
 type appOperation struct {
@@ -647,16 +646,12 @@ func buildRuntime(_ context.Context, cfg *config.Config, layout projectdomain.La
 	if err != nil {
 		return nil, fmt.Errorf("create conversation session: %w", err)
 	}
-	versionSvc := book.NewVersionService(absWS, layout.VersionRepositoryDir())
-	if fsSvc, err := workspacefs.ForWorkspaceAt(absWS, layout.StoreRoot); err == nil {
-		versionSvc.SetSnapshotGuard(fsSvc.WithReadLock)
-	}
 	keepStore = true
 	return &runtimeState{
 		projectID: layout.ProjectID, projectStoreRoot: layout.StoreRoot, workspace: absWS,
 		bookState: state, bookService: book.NewService(absWS),
 		interactive:  interactive.NewStoreWithNovaDir(absWS, runtimeCfg.DataDir()),
-		sessionStore: store, session: sess, versionService: versionSvc,
+		sessionStore: store, session: sess,
 	}, nil
 }
 

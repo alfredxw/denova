@@ -11,13 +11,15 @@ import (
 
 type reloadTestHost struct {
 	runtime Runtime
+	target  Target
 	applied config.LayeredSettings
 	layer   config.SettingsLayer
 }
 
 func (host *reloadTestHost) SettingsRuntime(Target) (Runtime, error) { return host.runtime, nil }
 
-func (host *reloadTestHost) ApplySettings(settings config.LayeredSettings, layer config.SettingsLayer) {
+func (host *reloadTestHost) ApplySettings(target Target, settings config.LayeredSettings, layer config.SettingsLayer) {
+	host.target = target
 	host.applied = settings
 	host.layer = layer
 }

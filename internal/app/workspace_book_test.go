@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,12 +12,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"denova/config"
 	"denova/internal/agents/attachment"
 	"denova/internal/agents/skills"
+	agenttool "denova/internal/agents/tool"
+	appsettings "denova/internal/app/settings"
 	apptask "denova/internal/app/task"
 	"denova/internal/automation"
 	"denova/internal/book"
@@ -371,4 +375,133 @@ func TestManagedDataDirectoryRunsAfterCopyingToAnotherRoot(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestSwitchWorkspaceKeepsSingleCanonicalVersionServiceAndSyncsSettings(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	t.Setenv("DENOVA_DIR", root)
+	t.Setenv("NOVA_DIR", root)
+	application := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root}))(t)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			application.Close()
+		}
+	})
+
+	bookA := must(application.CreateBook(ctx, root, "Book A", "", "", book.StructureChapters))(t)
+	bookB := must(application.CreateBook(ctx, root, "Book B", "", "", book.StructureChapters))(t)
+	filesA, filesB := book.NewService(bookA.Workspace), book.NewService(bookB.Workspace)
+	mustOK(t, filesA.Create("chapters/ch00001-a.md", "file", "A initial"))
+	mustOK(t, filesB.Create("chapters/ch00001-b.md", "file", "B initial"))
+
+	// Switch foreground to Book A and exercise AgentChat + ProjectFiles on Book A,
+	// plus background access on Book B before switching foreground to Book B.
+	must(application.SwitchWorkspace(ctx, bookA.Workspace))(t)
+	_ = must(application.AgentChat().ProjectRuntime(ctx, bookA.ProjectID))(t)
+	resA1 := must(application.ProjectFiles().ProjectVersions(bookA.ProjectID))(t)
+	resB1 := must(application.ProjectFiles().ProjectVersions(bookB.ProjectID))(t)
+	vsA, vsB := resA1.VersionService, resB1.VersionService
+	if vsA == nil || vsB == nil || vsA == vsB {
+		t.Fatalf("unexpected initial version services: vsA=%p vsB=%p", vsA, vsB)
+	}
+
+	// Simulate an in-flight Writing AI / AgentChat turn checkpoint on Book A
+	// while the user switches foreground to Book B.
+	cpHandle := must(vsA.BeginTurnCheckpoint(ctx, "run-in-flight-a", "session-a"))(t)
+	must(application.SwitchWorkspace(ctx, bookB.Workspace))(t)
+
+	// Switching away from Book A must neither close vsA nor delete its in-flight pin,
+	// and switching to Book B must reuse the already-open vsB instead of creating a duplicate.
+	if gotA := must(application.ProjectFiles().ProjectVersions(bookA.ProjectID))(t).VersionService; gotA != vsA {
+		t.Fatalf("Book A version service changed after switching away: got=%p want=%p", gotA, vsA)
+	}
+	if gotB := must(application.ProjectFiles().ProjectVersions(bookB.ProjectID))(t).VersionService; gotB != vsB {
+		t.Fatalf("Book B created duplicate version service on SwitchWorkspace: got=%p want=%p", gotB, vsB)
+	}
+	layoutA := must(application.projectRegistry.Layout(must(application.projectRegistry.Get(bookA.ProjectID))(t)))(t)
+	pinRefPath := filepath.Join(layoutA.VersionRepositoryDir(), "refs", "denova", "in-flight", "run-in-flight-a")
+	if _, err := os.Stat(pinRefPath); err != nil {
+		t.Fatalf("expected Book A in-flight turn pin to survive SwitchWorkspace: %v", err)
+	}
+
+	// Finish the background turn checkpoint on Book A, then switch back to Book A.
+	mustOK(t, filesA.WriteFile("chapters/ch00001-a.md", "A edited while B in foreground"))
+	turnEntry := must(vsA.FinishTurnCheckpoint(ctx, cpHandle, []string{"chapters/ch00001-a.md"}))(t)
+	if turnEntry == nil || turnEntry.RunID != "run-in-flight-a" {
+		t.Fatalf("unexpected finished turn entry: %#v", turnEntry)
+	}
+	must(application.SwitchWorkspace(ctx, bookA.Workspace))(t)
+	if gotA := must(application.ProjectFiles().ProjectVersions(bookA.ProjectID))(t).VersionService; gotA != vsA {
+		t.Fatalf("Book A version service changed after switching back: got=%p want=%p", gotA, vsA)
+	}
+
+	// Verified AI mutation callback and concurrent version operations on Book A must
+	// keep sharing the live single instance without Use-After-Close or .tmp collisions.
+	application.verifiedWorkspaceMutationCallback(bookA.ProjectID)(ctx, []agenttool.Mutation{{Target: "chapters/ch00001-a.md"}}, agenttool.Verification{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := range 4 {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			if _, err := application.ProjectFiles().VersionStatus(ctx, bookA.ProjectID); err != nil {
+				errCh <- fmt.Errorf("status %d: %w", n, err)
+			}
+		}(i)
+		go func(n int) {
+			defer wg.Done()
+			handle, err := vsA.BeginTurnCheckpoint(ctx, fmt.Sprintf("run-concurrent-%d", n), "session-a")
+			if err != nil {
+				errCh <- fmt.Errorf("begin checkpoint %d: %w", n, err)
+				return
+			}
+			if err := vsA.CancelTurnCheckpoint(handle); err != nil {
+				errCh <- fmt.Errorf("cancel checkpoint %d: %w", n, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Patch user-layer settings and verify both foreground Book A and background Book B reflect updates.
+	userPatch := must(json.Marshal(map[string]any{"version_timed_enabled": false, "version_timed_interval_minutes": 25}))(t)
+	snap := must(application.SettingsService().Snapshot(appsettings.Global()))(t)
+	_, err := application.SettingsService().Patch(appsettings.Global(), config.SettingsLayerUser, userPatch, snap.Revisions.User)
+	mustOK(t, err)
+	if res := must(application.ProjectFiles().ProjectVersions(bookA.ProjectID))(t); res.Settings.TimedEnabled || res.Settings.TimedIntervalMinutes != 25 {
+		t.Fatalf("Book A settings after user patch = %+v", res.Settings)
+	}
+	if res := must(application.ProjectFiles().ProjectVersions(bookB.ProjectID))(t); res.Settings.TimedEnabled || res.Settings.TimedIntervalMinutes != 25 {
+		t.Fatalf("Book B settings after user patch = %+v", res.Settings)
+	}
+
+	// Re-enable user-layer auto-version and patch a workspace-layer setting on background Book B
+	// without disturbing Book A's foreground configuration or creating a second VersionService.
+	snap2 := must(application.SettingsService().Snapshot(appsettings.Global()))(t)
+	reenablePatch := must(json.Marshal(map[string]any{"version_timed_enabled": true, "version_timed_interval_minutes": 15}))(t)
+	_, err = application.SettingsService().Patch(appsettings.Global(), config.SettingsLayerUser, reenablePatch, snap2.Revisions.User)
+	mustOK(t, err)
+	if res := must(application.ProjectFiles().ProjectVersions(bookB.ProjectID))(t); !res.Settings.TimedEnabled || res.Settings.TimedIntervalMinutes != 15 || res.VersionService != vsB {
+		t.Fatalf("Book B after user re-enable = %+v vs=%p want=%p", res.Settings, res.VersionService, vsB)
+	}
+	wsSnap := must(application.SettingsService().Snapshot(appsettings.Project(bookB.ProjectID)))(t)
+	_, err = application.SettingsService().Patch(appsettings.Project(bookB.ProjectID), config.SettingsLayerWorkspace, []byte(`{"agent_tool_parallelism":3}`), wsSnap.Revisions.Workspace)
+	mustOK(t, err)
+	if res := must(application.ProjectFiles().ProjectVersions(bookB.ProjectID))(t); res.VersionService != vsB {
+		t.Fatalf("Book B version service changed after workspace patch: got=%p want=%p", res.VersionService, vsB)
+	}
+
+	// Closing App must close every open VersionService in the single registry.
+	application.Close()
+	closed = true
+	if _, err := vsA.Create("after-app-close", book.VersionSourceManual, book.DefaultVersionAutoSettings()); !errors.Is(err, book.ErrVersionClosed) {
+		t.Fatalf("vsA after App.Close() = %v, want ErrVersionClosed", err)
+	}
+	if _, err := vsB.Create("after-app-close", book.VersionSourceManual, book.DefaultVersionAutoSettings()); !errors.Is(err, book.ErrVersionClosed) {
+		t.Fatalf("vsB after App.Close() = %v, want ErrVersionClosed", err)
+	}
 }

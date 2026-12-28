@@ -153,8 +153,8 @@ type (
 		Service  *book.VersionService
 		Settings book.VersionAutoSettings
 	}
-	MutationVersioningProvider interface {
-		ProjectFileMutationVersioning(projectID, workspace, stateRoot string) MutationVersioning
+	VersionSettingsProvider interface {
+		ProjectVersionAutoSettings(projectID, workspace, stateRoot string) book.VersionAutoSettings
 	}
 	VersionResources struct {
 		ProjectID, Workspace, StateRoot string
@@ -180,12 +180,12 @@ type (
 	}
 	ServiceOption func(*Service)
 	Service       struct {
-		registry           *projectdomain.Registry
-		versioningProvider MutationVersioningProvider
-		treeEntryLimit     int
-		versions           bookVersioningCache
-		assetMetaMu        sync.Mutex
-		assetMeta          map[string]cachedAssetMeta
+		registry         *projectdomain.Registry
+		settingsProvider VersionSettingsProvider
+		treeEntryLimit   int
+		versions         bookVersioningCache
+		assetMetaMu      sync.Mutex
+		assetMeta        map[string]cachedAssetMeta
 	}
 	projectRuntime struct {
 		record projectdomain.Record
@@ -203,10 +203,10 @@ func NewService(registry *projectdomain.Registry, options ...ServiceOption) *Ser
 	return NewServiceWithVersioning(registry, nil, options...)
 }
 
-// NewServiceWithVersioning reuses a foreground Writing scheduler when the host
-// has one and owns a scoped scheduler for every other version-capable Project.
-func NewServiceWithVersioning(registry *projectdomain.Registry, provider MutationVersioningProvider, options ...ServiceOption) *Service {
-	s := &Service{registry: registry, versioningProvider: provider, treeEntryLimit: DefaultTreeEntryLimit}
+// NewServiceWithVersioning owns the canonical per-Project VersionService
+// registry while resolving layered auto-version settings from the host.
+func NewServiceWithVersioning(registry *projectdomain.Registry, provider VersionSettingsProvider, options ...ServiceOption) *Service {
+	s := &Service{registry: registry, settingsProvider: provider, treeEntryLimit: DefaultTreeEntryLimit}
 	for _, option := range options {
 		if option != nil {
 			option(s)
@@ -681,6 +681,33 @@ func (s *Service) ScheduleAutoVersion(projectID string) error {
 	return nil
 }
 
+// ConfigureAutoVersion refreshes auto-version settings on an already open
+// Project VersionService without lazily opening unvisited Projects.
+func (s *Service) ConfigureAutoVersion(projectID string) {
+	if s == nil {
+		return
+	}
+	entry, ok := s.versions.lookup(strings.TrimSpace(projectID))
+	if !ok || entry.service == nil {
+		return
+	}
+	entry.service.ConfigureAutoVersion(s.versionAutoSettings(entry.projectID, entry.workspace, entry.storeRoot))
+}
+
+// ConfigureAllAutoVersions refreshes auto-version settings across every
+// currently open Project VersionService.
+func (s *Service) ConfigureAllAutoVersions() {
+	if s == nil {
+		return
+	}
+	for _, entry := range s.versions.snapshot() {
+		if entry.service == nil {
+			continue
+		}
+		entry.service.ConfigureAutoVersion(s.versionAutoSettings(entry.projectID, entry.workspace, entry.storeRoot))
+	}
+}
+
 func (s *Service) scheduleAutoVersion(rt projectRuntime) {
 	if v := s.mutationVersioning(rt); v.Service != nil {
 		v.Service.ScheduleAutoVersion(v.Settings)
@@ -703,19 +730,21 @@ func supportsVersions(t projectdomain.Type) bool {
 	return t == projectdomain.TypeBook || t == projectdomain.TypeAgents || t == projectdomain.TypeGeneral
 }
 
+func (s *Service) versionAutoSettings(projectID, workspace, stateRoot string) book.VersionAutoSettings {
+	if s != nil && s.settingsProvider != nil {
+		return s.settingsProvider.ProjectVersionAutoSettings(projectID, workspace, stateRoot)
+	}
+	return book.DefaultVersionAutoSettings()
+}
+
 func (s *Service) mutationVersioning(rt projectRuntime) MutationVersioning {
 	if !supportsVersions(rt.record.Type) {
 		return MutationVersioning{}
 	}
-	settings := book.DefaultVersionAutoSettings()
-	if s.versioningProvider != nil {
-		host := s.versioningProvider.ProjectFileMutationVersioning(rt.record.ID, rt.layout.ContentRoot, rt.layout.StoreRoot)
-		settings = host.Settings
-		if host.Service != nil {
-			return host
-		}
+	return MutationVersioning{
+		Service:  s.versions.resolve(rt.record.ID, rt.layout.ContentRoot, rt.layout.StoreRoot, rt.layout.VersionRepositoryDir()),
+		Settings: s.versionAutoSettings(rt.record.ID, rt.layout.ContentRoot, rt.layout.StoreRoot),
 	}
-	return MutationVersioning{Service: s.versions.resolve(rt.record.ID, rt.layout.ContentRoot, rt.layout.VersionRepositoryDir()), Settings: settings}
 }
 
 type bookVersioningCache struct {
@@ -725,32 +754,62 @@ type bookVersioningCache struct {
 }
 
 type cachedBookVersioning struct {
-	workspace, repository string
-	service               *book.VersionService
+	projectID, workspace, storeRoot, repository string
+	service                                     *book.VersionService
 }
 
-func (c *bookVersioningCache) resolve(projectID, workspace, repository string) *book.VersionService {
+func (c *bookVersioningCache) resolve(projectID, workspace, storeRoot, repository string) *book.VersionService {
+	var replaced *book.VersionService
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	if c.entries == nil {
 		c.entries = make(map[string]cachedBookVersioning)
 	}
 	cached := c.entries[projectID]
-	if cached.service == nil || filepath.Clean(cached.workspace) != filepath.Clean(workspace) || filepath.Clean(cached.repository) != filepath.Clean(repository) {
-		if cached.service != nil {
-			cached.service.Close()
-		}
+	if cached.service == nil ||
+		filepath.Clean(cached.workspace) != filepath.Clean(workspace) ||
+		filepath.Clean(cached.storeRoot) != filepath.Clean(storeRoot) ||
+		filepath.Clean(cached.repository) != filepath.Clean(repository) {
+		replaced = cached.service
 		vs := book.NewVersionService(workspace, repository)
-		if fsSvc, err := workspacefs.ForWorkspaceAt(workspace, filepath.Dir(filepath.Dir(repository))); err == nil {
+		if fsSvc, err := workspacefs.ForWorkspaceAt(workspace, storeRoot); err == nil {
 			vs.SetSnapshotGuard(fsSvc.WithReadLock)
 		}
-		cached = cachedBookVersioning{workspace, repository, vs}
+		cached = cachedBookVersioning{projectID, workspace, storeRoot, repository, vs}
 		c.entries[projectID] = cached
 	}
-	return cached.service
+	service := cached.service
+	c.mu.Unlock()
+	if replaced != nil {
+		replaced.Close()
+	}
+	return service
+}
+
+func (c *bookVersioningCache) lookup(projectID string) (cachedBookVersioning, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || projectID == "" {
+		return cachedBookVersioning{}, false
+	}
+	entry, ok := c.entries[projectID]
+	return entry, ok
+}
+
+func (c *bookVersioningCache) snapshot() []cachedBookVersioning {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || len(c.entries) == 0 {
+		return nil
+	}
+	out := make([]cachedBookVersioning, 0, len(c.entries))
+	for _, entry := range c.entries {
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (c *bookVersioningCache) closeProject(projectID string) {

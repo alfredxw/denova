@@ -114,7 +114,6 @@ type interactiveAgentCycle struct {
 	store            *interactive.Store
 	state            *book.State
 	bookService      *book.Service
-	versionService   *book.VersionService
 	executionRuntime *agentexecution.Runtime
 	sessionStore     *session.Store
 	runtimeCfg       config.Config
@@ -622,7 +621,7 @@ func (a *App) prepareInteractiveAgentCycle(ctx context.Context, req InteractiveA
 	}
 	cycle := &interactiveAgentCycle{
 		app: a, store: a.interactive, state: a.bookState, bookService: a.bookService,
-		versionService: a.versionService, executionRuntime: a.executionRuntime, sessionStore: a.sessionStore,
+		executionRuntime: a.executionRuntime, sessionStore: a.sessionStore,
 		runtimeCfg: *a.cfg, workspace: strings.TrimSpace(a.workspace), storyID: strings.TrimSpace(req.StoryID),
 	}
 	a.mu.RUnlock()
@@ -744,7 +743,7 @@ func (c *interactiveAgentCycle) options(taskID string) agentrun.Options {
 		TaskID: strings.TrimSpace(taskID), StoryID: c.storyID, BranchID: c.branchID, Workspace: c.workspace, Mode: "interactive",
 		IdleTimeout: appagentruntime.IdleTimeout(c.runtimeCfg), ToolResultMaxBytes: appagentruntime.ToolResultMaxBytes(c.runtimeCfg),
 		SystemPromptLog:     c.systemPrompt,
-		OnMutationsVerified: c.app.verifiedWorkspaceMutationCallback("interactive_agent_post_run", c.versionService, versionAutoSettingsForConfig(&c.runtimeCfg)),
+		OnMutationsVerified: c.app.verifiedWorkspaceMutationCallback(c.runtimeCfg.ProjectID),
 	}
 }
 

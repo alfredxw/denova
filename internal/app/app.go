@@ -138,7 +138,6 @@ type App struct {
 	agentEngines               *agentruntime.Engines
 	projectRegistry            *projectdomain.Registry
 	bookMetaStore              *book.MetaStore
-	versionService             *book.VersionService
 	activeInteractiveRun       *interactiveTaskRun
 	workspaceTasks             map[*apptask.Task]registeredWorkspaceTask
 	workspaceTransition        bool
@@ -492,7 +491,7 @@ func (a *App) buildBookRuntime(ctx context.Context, cfg *config.Config, ws strin
 
 func (a *App) applyRuntime(rt *runtimeState) {
 	a.workspace, a.bookState, a.bookService = rt.workspace, rt.bookState, rt.bookService
-	a.interactive, a.sessionStore, a.session, a.versionService = rt.interactive, rt.sessionStore, rt.session, rt.versionService
+	a.interactive, a.sessionStore, a.session = rt.interactive, rt.sessionStore, rt.session
 	if a.cfg != nil {
 		a.cfg.ProjectID, a.cfg.ProjectStoreDir = rt.projectID, rt.projectStoreRoot
 	}
@@ -501,7 +500,7 @@ func (a *App) applyRuntime(rt *runtimeState) {
 
 func (a *App) clearRuntime() {
 	a.workspace, a.cfg.Workspace, a.cfg.ProjectID, a.cfg.ProjectStoreDir = "", "", "", ""
-	a.bookState, a.bookService, a.interactive, a.sessionStore, a.session, a.versionService, a.activeInteractiveRun = nil, nil, nil, nil, nil, nil, nil
+	a.bookState, a.bookService, a.interactive, a.sessionStore, a.session, a.activeInteractiveRun = nil, nil, nil, nil, nil, nil
 }
 
 const appShutdownTimeout = 6 * time.Second
@@ -523,7 +522,7 @@ func (a *App) closeWithTimeout(timeout time.Duration) {
 		a.mu.Lock()
 		a.closed = true
 		rootCancel := a.rootCancel
-		rootScope, verSvc, wsFiles, intStore, sessStore := a.rootScope, a.versionService, a.workspaceFiles, a.interactive, a.sessionStore
+		rootScope, wsFiles, intStore, sessStore := a.rootScope, a.workspaceFiles, a.interactive, a.sessionStore
 		a.mu.Unlock()
 
 		// Cancel the root application context first so in-flight warmups,
@@ -563,12 +562,12 @@ func (a *App) closeWithTimeout(timeout time.Duration) {
 			logErr("[app] close automation service failed", a.automationApp.Close(ctx))
 		}
 		a.agentChatApp.Close(ctx)
-		a.projectFiles.Close()
 		a.abortOwnedAgentTasks(ctx)
 		if rootScope != nil {
 			logErr("[app] wait lifecycle scope failed", rootScope.Wait(ctx))
 		}
-		closeDetachedStores(ctx, "shutdown", a.workspace, intStore, sessStore, verSvc)
+		a.projectFiles.Close()
+		closeDetachedStores(ctx, "shutdown", a.workspace, intStore, sessStore)
 		if a.executionRuntime != nil {
 			logErr("[app] close durable agent runtime failed", a.executionRuntime.Close(ctx))
 		}

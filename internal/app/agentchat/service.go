@@ -52,7 +52,7 @@ type (
 		AgentEngines() *agentruntime.Engines
 		ProjectVersionService(string) (*book.VersionService, error)
 		CurrentWorkspace() string
-		OnVerifiedMutations(context.Context, string, *book.VersionService, config.Config, []agenttool.Mutation, agenttool.Verification)
+		OnVerifiedMutations(context.Context, string, config.Config, []agenttool.Mutation, agenttool.Verification)
 		ProjectAgentHostCapabilities(context.Context, projectdomain.Type, *config.Config, string) (agents.AgentHostCapabilities, error)
 	}
 	// Binding is the explicit Project conversation identity carried by every AgentChat operation.
@@ -135,7 +135,6 @@ type projectRuntime struct {
 	state                                      *book.State
 	store                                      *session.Store
 	bookService                                *book.Service
-	versionService                             *book.VersionService
 	executionRuntime                           *agentexecution.Runtime
 	cfg                                        config.Config
 	used                                       uint64
@@ -150,7 +149,7 @@ func (rt *projectRuntime) conversation(sess *session.Session) conversationapp.Ru
 		PageInstructions: rt.pageInstructions, ProjectID: rt.projectID, ProjectType: rt.projectType,
 		ProjectStore: rt.stateRoot, AgentKind: rt.agentKind, Session: sess, State: rt.state,
 		BookService: rt.bookService, ExecutionRuntime: rt.executionRuntime, Workspace: rt.workspace,
-		VersionService: rt.versionService, Config: rt.cfg,
+		Config: rt.cfg,
 	}
 }
 
@@ -330,10 +329,6 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 			return nil, err
 		}
 	}
-	versionService, err := s.host.ProjectVersionService(record.ID)
-	if err != nil {
-		return nil, fmt.Errorf("resolve shared Project version service: %w", err)
-	}
 	store, err := s.projectSessionStore(record.ID, layout.SessionsDir(), true)
 	if err != nil {
 		return nil, err
@@ -348,7 +343,7 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 	project = &projectRuntime{
 		pageInstructions: s.host.PageInstructions, projectID: record.ID, projectType: record.Type,
 		agentKind: agentKind, stateRoot: layout.StoreRoot, workspace: workspace, state: state, store: store,
-		bookService: book.NewService(workspace), versionService: versionService, executionRuntime: executionRuntime, cfg: runtimeCfg,
+		bookService: book.NewService(workspace), executionRuntime: executionRuntime, cfg: runtimeCfg,
 	}
 	s.mu.Lock()
 	if s.closed {

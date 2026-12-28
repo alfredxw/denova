@@ -55,7 +55,7 @@ func (a *App) drainWorkspaceTransition(ctx context.Context, targets ...string) (
 	return current, a.endWorkspaceTransition, nil
 }
 
-func closeDetachedStores(ctx context.Context, label, ws string, intStore *interactive.Store, sessStore *session.Store, verSvc *book.VersionService) {
+func closeDetachedStores(ctx context.Context, label, ws string, intStore *interactive.Store, sessStore *session.Store) {
 	if intStore != nil {
 		if err := intStore.Close(); err != nil {
 			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s interactive journals failed workspace=%s err=%v", label, ws, err))
@@ -65,9 +65,6 @@ func closeDetachedStores(ctx context.Context, label, ws string, intStore *intera
 		if err := sessStore.Close(); err != nil {
 			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s session journals failed workspace=%s err=%v", label, ws, err))
 		}
-	}
-	if verSvc != nil {
-		verSvc.Close()
 	}
 }
 
@@ -101,7 +98,7 @@ func (a *App) SwitchWorkspace(ctx context.Context, path string) (string, error) 
 	if oldKey := lifecycleWorkspaceKey(current); oldKey != "" && oldKey != lifecycleWorkspaceKey(rt.workspace) {
 		delete(a.workspaceScopes, oldKey)
 	}
-	prevVer, prevInt, prevSess := a.versionService, a.interactive, a.sessionStore
+	prevInt, prevSess := a.interactive, a.sessionStore
 	a.applyRuntime(rt)
 	a.cfg.Workspace = rt.workspace
 	a.mu.Unlock()
@@ -111,10 +108,7 @@ func (a *App) SwitchWorkspace(ctx context.Context, path string) (string, error) 
 	if prevSess == rt.sessionStore {
 		prevSess = nil
 	}
-	if prevVer == rt.versionService {
-		prevVer = nil
-	}
-	closeDetachedStores(ctx, "previous", current, prevInt, prevSess, prevVer)
+	closeDetachedStores(ctx, "previous", current, prevInt, prevSess)
 	_, _ = a.projectRegistry.TouchBook(rt.workspace)
 	return rt.workspace, nil
 }
@@ -165,11 +159,11 @@ func (a *App) activateFallbackWorkspaceExcluding(ctx context.Context, excludedID
 	}
 	defer endTransition()
 	a.mu.Lock()
-	prevVer, prevInt, prevSess := a.versionService, a.interactive, a.sessionStore
+	prevInt, prevSess := a.interactive, a.sessionStore
 	delete(a.workspaceScopes, lifecycleWorkspaceKey(current))
 	a.clearRuntime()
 	a.mu.Unlock()
-	closeDetachedStores(ctx, "cleared", current, prevInt, prevSess, prevVer)
+	closeDetachedStores(ctx, "cleared", current, prevInt, prevSess)
 	return "", nil
 }
 

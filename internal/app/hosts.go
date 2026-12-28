@@ -24,6 +24,7 @@ import (
 	automationapp "denova/internal/app/automation"
 	imageapp "denova/internal/app/image"
 	platformapp "denova/internal/app/platform"
+	projectfilesapp "denova/internal/app/projectfiles"
 	resourcecatalogapp "denova/internal/app/resourcecatalog"
 	appsettings "denova/internal/app/settings"
 	"denova/internal/automation"
@@ -305,7 +306,7 @@ func (h appHost) SettingsRuntime(target appsettings.Target) (appsettings.Runtime
 	return appsettings.Runtime{Config: *runtimeCfg, Layered: &layered, ProjectID: projectID, Workspace: ws, ProjectConfigPath: cfgPath, BookState: state}, nil
 }
 
-func (h appHost) ApplySettings(layered config.LayeredSettings, layer config.SettingsLayer) {
+func (h appHost) ApplySettings(target appsettings.Target, layered config.LayeredSettings, layer config.SettingsLayer) {
 	if h.App == nil {
 		return
 	}
@@ -314,30 +315,31 @@ func (h appHost) ApplySettings(layered config.LayeredSettings, layer config.Sett
 		h.statisticsApp.SetEnabled(enabled == nil || *enabled)
 	}
 	projectID := h.ProjectID()
-	target := appsettings.Global()
-	if projectID != "" {
-		target = appsettings.Project(projectID)
-	}
-	runtime, err := h.SettingsRuntime(target)
-	if err != nil {
-		slog.ErrorContext(context.Background(), "[app/hosts] reload foreground settings after persistence failed", "project_id", projectID, "error", err)
-		return
-	}
-	h.mu.Lock()
-	if h.cfg == nil || strings.TrimSpace(h.cfg.ProjectID) != projectID {
-		h.mu.Unlock()
-		return
-	}
-	*h.cfg = runtime.Config
-	syncRuntimeDiagnostics(h.cfg)
-	versionSvc, autoSettings := h.versionService, versionAutoSettingsForConfig(h.cfg)
-	h.mu.Unlock()
-	if layer == config.SettingsLayerUser {
-		if versionSvc != nil {
-			versionSvc.ConfigureAutoVersion(autoSettings)
+	if layer == config.SettingsLayerUser || (projectID != "" && target.ProjectID() == projectID) {
+		reloadTarget := appsettings.Global()
+		if projectID != "" {
+			reloadTarget = appsettings.Project(projectID)
 		}
+		if runtime, err := h.SettingsRuntime(reloadTarget); err != nil {
+			slog.ErrorContext(context.Background(), "[app/hosts] reload foreground settings after persistence failed", "project_id", projectID, "error", err)
+		} else {
+			h.mu.Lock()
+			if h.cfg != nil && strings.TrimSpace(h.cfg.ProjectID) == projectID {
+				*h.cfg = runtime.Config
+				syncRuntimeDiagnostics(h.cfg)
+			}
+			h.mu.Unlock()
+		}
+	}
+	switch layer {
+	case config.SettingsLayerUser:
+		h.ProjectFiles().ConfigureAllAutoVersions()
 		if err := h.ProjectFiles().ScheduleAutoVersion(projectdomain.AgentsProjectID); err != nil {
 			slog.ErrorContext(context.Background(), "[app/hosts] schedule Agents Project version after user Agent settings mutation failed", "project_id", projectdomain.AgentsProjectID, "error", err)
+		}
+	case config.SettingsLayerWorkspace:
+		if pid := target.ProjectID(); pid != "" {
+			h.ProjectFiles().ConfigureAutoVersion(pid)
 		}
 	}
 }
@@ -427,11 +429,11 @@ func (h agentChatHost) ProjectAgentHostCapabilities(ctx context.Context, project
 	}
 	return h.AgentHostCapabilities(ctx, cfg, agentKind)
 }
-func (h agentChatHost) OnVerifiedMutations(ctx context.Context, source string, versionSvc *book.VersionService, cfg config.Config, mutations []agenttool.Mutation, verification agenttool.Verification) {
+func (h agentChatHost) OnVerifiedMutations(ctx context.Context, _ string, cfg config.Config, mutations []agenttool.Mutation, verification agenttool.Verification) {
 	if h.App == nil {
 		return
 	}
-	h.verifiedWorkspaceMutationCallback(source, versionSvc, versionAutoSettingsForConfig(&cfg))(ctx, mutations, verification)
+	h.verifiedWorkspaceMutationCallback(cfg.ProjectID)(ctx, mutations, verification)
 	if cfg.ProjectID == projectdomain.AgentsProjectID && len(mutations) > 0 {
 		if _, err := h.SettingsService().Reload(appsettings.Global(), config.SettingsLayerUser); err != nil {
 			slog.ErrorContext(ctx, "[app/hosts] reload Agent Profiles after Agents Project mutation failed", "project_id", projectdomain.AgentsProjectID, "error", err)
@@ -613,11 +615,14 @@ func (h automationHost) AcceptProjectConversationTurn(ctx context.Context, turn 
 	}
 }
 
-func (a *App) verifiedWorkspaceMutationCallback(_ string, versionSvc *book.VersionService, settings book.VersionAutoSettings) func(context.Context, []agenttool.Mutation, agenttool.Verification) {
-	return func(_ context.Context, mutations []agenttool.Mutation, _ agenttool.Verification) {
+func (a *App) verifiedWorkspaceMutationCallback(projectID string) func(context.Context, []agenttool.Mutation, agenttool.Verification) {
+	projectID = strings.TrimSpace(projectID)
+	return func(ctx context.Context, mutations []agenttool.Mutation, _ agenttool.Verification) {
 		a.Automation().NotifyWorkspaceIdle()
-		if len(mutations) > 0 && versionSvc != nil {
-			versionSvc.ScheduleAutoVersion(settings)
+		if len(mutations) > 0 && projectID != "" {
+			if err := a.ProjectFiles().ScheduleAutoVersion(projectID); err != nil && !errors.Is(err, projectfilesapp.ErrVersionsUnsupported) {
+				slog.WarnContext(ctx, "[app] schedule auto version after verified mutations failed", "project_id", projectID, "error", err)
+			}
 		}
 	}
 }
