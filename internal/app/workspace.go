@@ -238,6 +238,41 @@ func (a *App) CreateBook(ctx context.Context, parentDir, title, author, descript
 	return BookCreationResult{ProjectID: proj.ID, Workspace: ws, Meta: meta}, nil
 }
 
+// ImportNovelToNewBook creates a new Book Project and writes already-parsed novel
+// chapters into it, rolling back the new Book on write failure so no orphan book remains.
+func (a *App) ImportNovelToNewBook(ctx context.Context, parentDir string, parsed book.ParsedNovel, title, author, description string) (book.NovelImportResult, error) {
+	prevWS := a.Workspace()
+	created, err := a.CreateBook(
+		ctx, parentDir,
+		cmp.Or(strings.TrimSpace(title), parsed.Preview.Title),
+		strings.TrimSpace(author),
+		strings.TrimSpace(description),
+		parsed.Preview.Structure,
+	)
+	if err != nil {
+		return book.NovelImportResult{}, err
+	}
+	importPreview, paths, err := book.ImportParsedNovelToWorkspace(created.Workspace, parsed)
+	if err != nil {
+		if _, rmErr := a.RemoveBook(created.Workspace); rmErr != nil {
+			slog.ErrorContext(ctx, "novel_import_rollback_archive_failed", "project_id", created.ProjectID, "workspace", created.Workspace, "error", rmErr)
+		}
+		if rmErr := os.RemoveAll(created.Workspace); rmErr != nil {
+			slog.ErrorContext(ctx, "novel_import_rollback_remove_failed", "project_id", created.ProjectID, "workspace", created.Workspace, "error", rmErr)
+		}
+		if prevWS != "" && prevWS != created.Workspace && a.Workspace() != prevWS {
+			if _, swErr := a.SwitchWorkspace(ctx, prevWS); swErr != nil {
+				slog.WarnContext(ctx, "novel_import_rollback_restore_workspace_failed", "workspace", prevWS, "error", swErr)
+			}
+		}
+		return book.NovelImportResult{}, err
+	}
+	return book.NovelImportResult{
+		Workspace: created.Workspace, BookMeta: &created.Meta, Title: importPreview.Title,
+		ChapterCount: importPreview.ChapterCount, TotalChars: importPreview.TotalChars, ChapterPaths: paths,
+	}, nil
+}
+
 func (a *App) Status() (bool, string) {
 	a.mu.RLock()
 	state := a.bookState

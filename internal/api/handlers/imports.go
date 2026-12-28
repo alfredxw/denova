@@ -414,27 +414,24 @@ func (h *Handlers) handleNovelImport(ctx context.Context, c *app.RequestContext)
 	if !ok {
 		return
 	}
-	preview, ok := h.previewNovelImport(ctx, c, fn, data, opts)
-	if !ok {
+	parsed, err := book.ParseNovelImport(fn, data, opts)
+	if err != nil {
+		slog.ErrorContext(ctx, "novel_import_preview_failed", "filename", fn, "error", err)
+		writeErrorKey(c, 400, "api.novelImport.parseFailed", "detail", err.Error())
 		return
 	}
 	denovaDir, ok := h.requireDenovaDir(c)
 	if !ok {
 		return
 	}
-	created, err := h.app.CreateBook(ctx, denovaDir, firstNonEmpty(string(c.FormValue("book_title")), preview.Title), strings.TrimSpace(string(c.FormValue("author"))), strings.TrimSpace(string(c.FormValue("description"))), preview.Structure)
+	res, err := h.app.ImportNovelToNewBook(ctx, denovaDir, parsed, string(c.FormValue("book_title")), string(c.FormValue("author")), string(c.FormValue("description")))
 	if err != nil {
+		slog.ErrorContext(ctx, "novel_import_failed", "filename", fn, "error", err)
 		writeErrorKey(c, choose(strings.Contains(err.Error(), "已存在"), 409, 500), "api.novelImport.importFailed", "detail", err.Error())
-	} else if importPreview, paths, err := book.ImportNovelToWorkspace(created.Workspace, fn, data, opts); err != nil {
-		slog.ErrorContext(ctx, "novel_import_failed", "filename", fn, "workspace", created.Workspace, "error", err)
-		writeErrorKey(c, 500, "api.novelImport.importFailed", "detail", err.Error())
-	} else {
-		c.JSON(200, book.NovelImportResult{
-			Workspace: created.Workspace, BookMeta: &created.Meta, Title: importPreview.Title,
-			ChapterCount: importPreview.ChapterCount, TotalChars: importPreview.TotalChars,
-			ChapterPaths: paths, Message: messageKey(c, "api.novelImport.imported"),
-		})
+		return
 	}
+	res.Message = messageKey(c, "api.novelImport.imported")
+	c.JSON(200, res)
 }
 
 var novelImportWarningKeys = map[string]string{

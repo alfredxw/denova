@@ -104,10 +104,12 @@ type parsedNovelChapter struct {
 	Content string
 }
 
-type parsedNovel struct {
+// ParsedNovel holds the result of decoding and splitting an imported novel once
+// so callers can preview, create a book, and write chapters without re-parsing.
+type ParsedNovel struct {
 	containers []string
 	Preview    NovelImportPreview
-	Chapters   []parsedNovelChapter
+	chapters   []parsedNovelChapter
 }
 
 type novelImportTitleKind string
@@ -128,16 +130,24 @@ type novelImportMarker struct {
 	info novelImportTitle
 }
 
+func ParseNovelImport(filename string, data []byte, opts ...NovelImportOptions) (ParsedNovel, error) {
+	return parseNovelImport(filename, data, mergeNovelImportOptions(opts...))
+}
+
 func PreviewNovelImport(filename string, data []byte, opts ...NovelImportOptions) (NovelImportPreview, error) {
-	parsed, err := parseNovelImport(filename, data, mergeNovelImportOptions(opts...))
+	parsed, err := ParseNovelImport(filename, data, opts...)
 	return parsed.Preview, err
 }
 
 func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...NovelImportOptions) (NovelImportPreview, []string, error) {
-	parsed, err := parseNovelImport(filename, data, mergeNovelImportOptions(opts...))
+	parsed, err := ParseNovelImport(filename, data, opts...)
 	if err != nil {
 		return NovelImportPreview{}, nil, err
 	}
+	return ImportParsedNovelToWorkspace(workspace, parsed)
+}
+
+func ImportParsedNovelToWorkspace(workspace string, parsed ParsedNovel) (NovelImportPreview, []string, error) {
 	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
 		return NovelImportPreview{}, nil, fmt.Errorf("创建章节目录失败: %w", err)
 	}
@@ -150,8 +160,8 @@ func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...Nov
 			return NovelImportPreview{}, nil, err
 		}
 	}
-	paths := make([]string, len(parsed.Chapters))
-	for i, ch := range parsed.Chapters {
+	paths := make([]string, len(parsed.chapters))
+	for i, ch := range parsed.chapters {
 		dst := filepath.Join(workspace, filepath.FromSlash(ch.Path))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return NovelImportPreview{}, nil, fmt.Errorf("创建章节子目录失败: %w", err)
@@ -162,6 +172,7 @@ func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...Nov
 		paths[i] = ch.Path
 	}
 	preview := parsed.Preview
+	preview.Chapters = append([]NovelImportChapter(nil), parsed.Preview.Chapters...)
 	for i := range preview.Chapters {
 		if i < len(paths) {
 			preview.Chapters[i].Path = paths[i]
@@ -170,32 +181,32 @@ func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...Nov
 	return preview, paths, nil
 }
 
-func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (parsedNovel, error) {
+func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (ParsedNovel, error) {
 	if opts.Structure != "" && !opts.Structure.Valid() {
-		return parsedNovel{}, ErrInvalidStructure
+		return ParsedNovel{}, ErrInvalidStructure
 	}
 	name := strings.TrimSpace(filename)
 	ext := strings.ToLower(filepath.Ext(name))
 	if ext != ".txt" && ext != ".md" && ext != ".markdown" {
-		return parsedNovel{}, fmt.Errorf("只支持 txt/md 文件")
+		return ParsedNovel{}, fmt.Errorf("只支持 txt/md 文件")
 	}
 	if len(data) == 0 {
-		return parsedNovel{}, fmt.Errorf("文件为空")
+		return ParsedNovel{}, fmt.Errorf("文件为空")
 	}
 	decoded, err := decodeNovelTextBytes(data)
 	if err != nil {
-		return parsedNovel{}, fmt.Errorf("只支持 UTF-8、UTF-16 或 GB18030 编码的 txt/md 文件")
+		return ParsedNovel{}, fmt.Errorf("只支持 UTF-8、UTF-16 或 GB18030 编码的 txt/md 文件")
 	}
 	text := strings.TrimSpace(blankLinePattern.ReplaceAllString(strings.TrimPrefix(strings.ReplaceAll(strings.ReplaceAll(decoded, "\r\n", "\n"), "\r", "\n"), "\ufeff"), "\n\n"))
 	if text == "" {
-		return parsedNovel{}, fmt.Errorf("文件内容为空")
+		return ParsedNovel{}, fmt.Errorf("文件内容为空")
 	}
 	opts.sourceExt = ext
 	language, title := detectNovelImportLanguage(text), strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
 	chapters, splitStrategy, splitRegex, warnings, err := splitNovelChaptersWithOptions(text, opts)
 	if err != nil {
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[novel-import] parse failed filename=%q err=%v", name, err))
-		return parsedNovel{}, err
+		return ParsedNovel{}, err
 	}
 	if ext == ".txt" {
 		for i := range chapters {
@@ -215,7 +226,7 @@ func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (pa
 	for i := range previewChapters {
 		previewChapters[i] = chapters[i].NovelImportChapter
 	}
-	return parsedNovel{
+	return ParsedNovel{
 		containers: containers,
 		Preview: NovelImportPreview{
 			Structure: structure, Title: title, Language: language,
@@ -223,7 +234,7 @@ func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (pa
 			SplitStrategy: splitStrategy, SplitRegex: splitRegex, SampleChars: opts.SampleChars,
 			ChapterCount: len(chapters), TotalChars: totalChars, Chapters: previewChapters, Warnings: warnings,
 		},
-		Chapters: chapters,
+		chapters: chapters,
 	}, nil
 }
 

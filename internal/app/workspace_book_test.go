@@ -505,3 +505,50 @@ func TestSwitchWorkspaceKeepsSingleCanonicalVersionServiceAndSyncsSettings(t *te
 		t.Fatalf("vsB after App.Close() = %v, want ErrVersionClosed", err)
 	}
 }
+
+func TestImportNovelToNewBookParsesOnceAndRollsBackOnFailure(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	t.Setenv("DENOVA_DIR", root)
+	t.Setenv("NOVA_DIR", root)
+	application := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root}))(t)
+	t.Cleanup(application.Close)
+
+	existing := must(application.CreateBook(ctx, root, "Existing Book", "", "", book.StructureChapters))(t)
+	inferCalls := 0
+	parsed := must(book.ParseNovelImport("custom.txt", []byte("== Part A ==\nFirst chapter.\n\n== Part B ==\nSecond chapter."), book.NovelImportOptions{
+		InferSplitRegex: func(string) (string, error) {
+			inferCalls++
+			return `^==\s*(.+?)\s*==$`, nil
+		},
+	}))(t)
+	imported := must(application.ImportNovelToNewBook(ctx, root, parsed, "", "Author", "Desc"))(t)
+	if inferCalls != 1 || imported.ChapterCount != 2 || len(imported.ChapterPaths) != 2 {
+		t.Fatalf("import failed: inferCalls=%d res=%+v", inferCalls, imported)
+	}
+	if _, err := os.Stat(filepath.Join(imported.Workspace, filepath.FromSlash(imported.ChapterPaths[0]))); err != nil {
+		t.Fatalf("imported chapter missing: %v", err)
+	}
+
+	// Switch back to existing book, then trigger a write failure after CreateBook succeeds:
+	// an invalid structure on ParsedNovel passes CreateBook (which defaults empty structure)
+	// and fails inside ImportParsedNovelToWorkspace, verifying complete rollback.
+	must(application.SwitchWorkspace(ctx, existing.Workspace))(t)
+	broken := book.ParsedNovel{Preview: book.NovelImportPreview{Title: "Broken Import"}}
+	if _, err := application.ImportNovelToNewBook(ctx, root, broken, "", "", ""); err == nil {
+		t.Fatal("expected error for broken parsed novel import")
+	}
+	orphanDir := filepath.Join(root, projectdomain.ContentDirectoryName, "Broken Import")
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("failed novel import left orphan directory %s (err=%v)", orphanDir, err)
+	}
+	if application.Workspace() != existing.Workspace {
+		t.Fatalf("workspace after rollback = %q, want %q", application.Workspace(), existing.Workspace)
+	}
+	books, err := application.projectRegistry.Books()
+	mustOK(t, err)
+	for _, b := range books {
+		if b.Name == "Broken Import" {
+			t.Fatalf("failed novel import left orphan registry record: %+v", b)
+		}
+	}
+}

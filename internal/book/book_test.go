@@ -378,6 +378,9 @@ func TestFilesTreeSafePathReplacerAndExport(t *testing.T) {
 		count              int
 	}{
 		{"hello", "hi", "Hello HELLO hello world", "hi hi hi world", false, 3},
+		{"Alice", "Bob", "Alice met alice and ALICE", "Bob met Bob and Bob", false, 3},
+		{"Chapter 1", "Chapter One", "chapter 1 / CHAPTER 1", "Chapter One / Chapter One", false, 2},
+		{"Denova", "X", "unrelated text", "unrelated text", false, 0},
 		{"林川", "陆离", "林川遇见小林川", "陆离遇见小陆离", false, 2},
 		{`(林川)和(韩月)`, "$2与$1", "林川和韩月进城", "韩月与林川进城", true, 1},
 		{`(\w+)@example\.com`, "$1 [at] cost $5 $$ $9", "contact bob@example.com now", "contact bob [at] cost $5 $ $9 now", true, 1},

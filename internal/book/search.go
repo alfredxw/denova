@@ -401,8 +401,18 @@ func (r *Replacer) ReplaceAll(content string) (string, int) {
 		}
 		return r.matcher.regex.ReplaceAllString(content, r.replacement), len(matches)
 	}
-	runes, queryRunes := []rune(content), []rune(r.matcher.literal)
-	if len(queryRunes) == 0 || len(queryRunes) > len(runes) {
+	if len(r.matcher.queryRunes) == 0 || len(content) < len(r.matcher.queryRunes) {
+		return content, 0
+	}
+	if r.matcher.asciiOnly {
+		if !containsFoldASCII(content, r.matcher.lowerLiteral) {
+			return content, 0
+		}
+	} else if !strings.Contains(strings.ToLower(content), r.matcher.lowerLiteral) {
+		return content, 0
+	}
+	runes, queryRunes := []rune(content), r.matcher.queryRunes
+	if len(queryRunes) > len(runes) {
 		return content, 0
 	}
 	var b strings.Builder
