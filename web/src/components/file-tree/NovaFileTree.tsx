@@ -161,7 +161,9 @@ export const NovaFileTree = forwardRef<FileTreeModel, NovaFileTreeProps>(functio
     const git = Object.fromEntries(['added', 'deleted', 'ignored', 'modified', 'renamed', 'untracked', 'descendant'].map((k) => [k, t(`files.tree.git.${k}`)]))
     const observeOpts: MutationObserverInit = { attributes: true, attributeFilter: ['data-item-path', 'data-item-flattened-subitem'], childList: true, subtree: true }
     let observer: MutationObserver | null = null
+    let frame = 0
     const localize = () => {
+      frame = 0
       observer?.disconnect()
       try {
         localizeTree(host, { ariaLabel, searchLabel, optionsLabel: t('sidebar.moreActions'), renameLabel: t('files.tree.renameInput'), getDisplayName, git })
@@ -169,9 +171,13 @@ export const NovaFileTree = forwardRef<FileTreeModel, NovaFileTreeProps>(functio
         if (observer && host.shadowRoot) observer.observe(host.shadowRoot, observeOpts)
       }
     }
-    observer = new MutationObserver(localize)
+    const scheduleLocalize = () => {
+      if (frame) return
+      frame = requestAnimationFrame(localize)
+    }
+    observer = new MutationObserver(scheduleLocalize)
     localize()
-    return () => { observer?.disconnect(); observer = null }
+    return () => { if (frame) cancelAnimationFrame(frame); observer?.disconnect(); observer = null }
   }), [ariaLabel, getDisplayName, model, resolvedTheme, searchLabel, t])
 
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Check, CheckCheck, ChevronDown, ChevronsDownUp, ChevronsUpDown, Folder, FolderCog, ImagePlus, Images, ListChecks, MoreHorizontal, Plus, Search, Sparkles, Tags, Trash2, Upload, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -59,21 +59,37 @@ export const LoreLibrary = memo(function LoreLibrary({
   const [coverTarget, setCoverTarget] = useState<{ id: string; action: LoreCoverAction } | null>(null), [deleteTargets, setDeleteTargets] = useState<LoreItem[] | null>(null)
   const [generationTargets, setGenerationTargets] = useState<string[] | null>(null), [generationMode, setGenerationMode] = useState<LoreBatchImageMode>('missing_covers'), [busy, setBusy] = useState(false)
 
-  const selected = useMemo(() => filteredItems.filter(i => selectedIds.includes(i.id)), [filteredItems, selectedIds])
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const selected = useMemo(() => (selectedIdSet.size ? filteredItems.filter(i => selectedIdSet.has(i.id)) : []), [filteredItems, selectedIdSet])
   const sections = useMemo(() => {
     if (view === 'category') return categorySections.map(s => ({ id: s.id, name: s.name || t(s.labelKey), icon: s.icon, items: sectionItems(items, s) }))
     const groups = new Map<string, LoreItem[]>(), untagged: LoreItem[] = []
     for (const item of items) {
       if (!item.tags?.length) untagged.push(item)
-      for (const tag of new Set((item.tags || []).map(loreTagFilterValue))) groups.set(tag, [...(groups.get(tag) ?? []), item])
+      for (const tag of new Set((item.tags || []).map(loreTagFilterValue))) {
+        const list = groups.get(tag)
+        if (list) list.push(item)
+        else groups.set(tag, [item])
+      }
     }
     return [...[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([tag, list]) => ({ id: `tag:${tag}`, name: tag === LORE_PROTAGONIST_TAG ? t('lore.library.protagonist') : tag, icon: Tags, items: list })), { id: 'untagged', name: t('lore.filters.untagged'), icon: Tags, items: untagged }]
   }, [items, categorySections, view, t])
 
-  const visibleIds = new Set(filteredItems.map(i => i.id)), itemOrder = view === 'category' ? directoryOrder : overviewOrder
-  const visibleSections = orderIndexEntries(sections.map(s => ({ ...s, items: orderIndexEntries(s.items.filter(i => visibleIds.has(i.id)), itemOrder.order[s.id], i => i.id) })).filter(s => s.items.length), overviewOrder.order[view], s => s.id)
-  const allCollapsed = visibleSections.length > 0 && visibleSections.every(s => collapsed[s.id]), coverItem = items.find(i => i.id === coverTarget?.id)
-  const toggle = (id: string) => setSelectedIds(ids => (ids.includes(id) ? ids.filter(v => v !== id) : [...ids, id]))
+  const itemOrder = view === 'category' ? directoryOrder : overviewOrder
+  const visibleSections = useMemo(() => {
+    const visibleIds = new Set(filteredItems.map(i => i.id))
+    return orderIndexEntries(
+      sections
+        .map(s => ({ ...s, items: orderIndexEntries(s.items.filter(i => visibleIds.has(i.id)), itemOrder.order[s.id], i => i.id) }))
+        .filter(s => s.items.length),
+      overviewOrder.order[view],
+      s => s.id,
+    )
+  }, [filteredItems, itemOrder.order, overviewOrder.order, sections, view])
+  const allCollapsed = visibleSections.length > 0 && visibleSections.every(s => collapsed[s.id])
+  const coverItem = useMemo(() => (coverTarget ? items.find(i => i.id === coverTarget.id) : undefined), [coverTarget, items])
+  const toggle = useCallback((id: string) => setSelectedIds(ids => (ids.includes(id) ? ids.filter(v => v !== id) : [...ids, id])), [])
+  const handleCover = useCallback((id: string, action: LoreCoverAction) => setCoverTarget({ id, action }), [])
   useEffect(() => { setSelectedIds([]) }, [filters, query])
   useEffect(() => { setCollapsed({}) }, [projectId])
 
@@ -139,7 +155,7 @@ export const LoreLibrary = memo(function LoreLibrary({
                   <LoreIndexSortableCard key={item.id} id={item.id} name={item.name} disabled={busy || selecting || section.items.length < 2}>
                     <DeferredContent eager={items.length <= 80} className="h-full [&>[data-slot=card]]:h-full" style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 360px' }}
                       placeholder={<button type="button" onClick={() => (selecting ? toggle(item.id) : onSelect(item.id))} className="flex w-full flex-col rounded-xl border bg-card p-4 text-left text-sm" style={{ minHeight: cardSize === 'small' ? 260 : cardSize === 'large' ? 440 : 360 }}><span className="mb-4 block w-full flex-1 rounded-md bg-muted" />{item.name}</button>}>
-                      <LibraryLoreCard projectId={projectId} item={item} cardSize={cardSize} selecting={selecting} selected={selectedIds.includes(item.id)} imageConfigured={imageConfigured} onSelect={() => onSelect(item.id)} onToggle={() => toggle(item.id)} onCover={action => setCoverTarget({ id: item.id, action })} onChanged={onChanged} />
+                      <LibraryLoreCard projectId={projectId} item={item} cardSize={cardSize} selecting={selecting} selected={selectedIdSet.has(item.id)} imageConfigured={imageConfigured} onSelect={onSelect} onToggle={toggle} onCover={handleCover} onChanged={onChanged} />
                     </DeferredContent>
                   </LoreIndexSortableCard>
                 ))}
@@ -177,9 +193,9 @@ function LibrarySection({ id, name, icon: Icon, ids, cardSize, disabled, open, o
   )
 }
 
-function LibraryLoreCard({ projectId, item, cardSize, selecting, selected, imageConfigured, onSelect, onToggle, onCover, onChanged }: {
+const LibraryLoreCard = memo(function LibraryLoreCard({ projectId, item, cardSize, selecting, selected, imageConfigured, onSelect, onToggle, onCover, onChanged }: {
   projectId: string; item: LoreItem; cardSize: LoreCardSize; selecting: boolean; selected: boolean; imageConfigured: boolean
-  onSelect: () => void; onToggle: () => void; onCover: (action: LoreCoverAction) => void; onChanged: (item: LoreItem) => void
+  onSelect: (id: string) => void; onToggle: (id: string) => void; onCover: (id: string, action: LoreCoverAction) => void; onChanged: (item: LoreItem) => void
 }) {
   const { t } = useTranslation(), [saving, setSaving] = useState(false)
   const count = item.resolved_materials?.length ?? 0, genLabel = t(loreImageURL(projectId, item) ? 'lore.library.regenerate' : 'lore.library.generateCover')
@@ -191,24 +207,24 @@ function LibraryLoreCard({ projectId, item, cardSize, selecting, selected, image
     finally { setSaving(false) }
   }
   return (
-    <LoreItemCard projectId={projectId} item={item} cardSize={cardSize} selected={selected} onSelect={selecting ? onToggle : onSelect} descriptionVisibility={cardSize === 'small' ? 'hidden' : 'visible'}
-      headerAction={<div className="flex size-8 items-center justify-center">{selecting ? <Checkbox className="relative after:absolute after:-inset-2" checked={selected} onCheckedChange={onToggle} aria-label={t('lore.library.selectItem', { name: item.name })} /> : <Switch checked={item.enabled} disabled={saving} onCheckedChange={v => void setEnabled(v)} aria-label={t('lore.library.enabledFor', { name: item.name })} title={t(item.enabled ? 'settingPanel.enabled' : 'settingPanel.disabled')} />}</div>}>
+    <LoreItemCard projectId={projectId} item={item} cardSize={cardSize} selected={selected} onSelect={selecting ? () => onToggle(item.id) : () => onSelect(item.id)} descriptionVisibility={cardSize === 'small' ? 'hidden' : 'visible'}
+      headerAction={<div className="flex size-8 items-center justify-center">{selecting ? <Checkbox className="relative after:absolute after:-inset-2" checked={selected} onCheckedChange={() => onToggle(item.id)} aria-label={t('lore.library.selectItem', { name: item.name })} /> : <Switch checked={item.enabled} disabled={saving} onCheckedChange={v => void setEnabled(v)} aria-label={t('lore.library.enabledFor', { name: item.name })} title={t(item.enabled ? 'settingPanel.enabled' : 'settingPanel.disabled')} />}</div>}>
       {item.tags?.length > 0 && <CardContent className="flex min-w-0 flex-wrap gap-1">{[...new Set(item.tags.map(loreTagFilterValue))].map(tag => <Badge key={tag} variant="secondary" className="h-auto max-w-full whitespace-normal break-all">{tag === LORE_PROTAGONIST_TAG ? t('lore.library.protagonist') : tag}</Badge>)}</CardContent>}
       {(!selecting || !item.enabled || count > 0) && (
         <CardContent className="mt-auto flex flex-wrap items-center gap-1">
           {selecting && !item.enabled && <Badge variant="outline">{t('lore.library.disabled')}</Badge>}
           {selecting ? (count > 0 && <Badge variant="outline">{t('lore.materials.tab', { count })}</Badge>) : (
             <div data-index-control className="flex min-w-max flex-1 items-center gap-0.5" onClick={e => e.stopPropagation()}>
-              <Button size="sm" variant="ghost" className="px-1.5" onClick={() => onCover('choose')} aria-label={t('lore.library.chooseCoverFor', { name: item.name })} title={`${t('lore.library.chooseCover')} · ${t('lore.materials.tab', { count })}`}><Images /><span>{count}</span></Button>
-              <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={t('lore.library.uploadCover')} title={t('lore.library.uploadCover')} onClick={() => onCover('upload')}><Upload /></Button>
-              <Button size="icon-sm" variant="ghost" disabled={!imageConfigured || !item.enabled} aria-label={genLabel} title={genHint} onClick={() => onCover('generate')}><Sparkles /></Button>
+              <Button size="sm" variant="ghost" className="px-1.5" onClick={() => onCover(item.id, 'choose')} aria-label={t('lore.library.chooseCoverFor', { name: item.name })} title={`${t('lore.library.chooseCover')} · ${t('lore.materials.tab', { count })}`}><Images /><span>{count}</span></Button>
+              <Button size="icon-sm" variant="ghost" className="ml-auto" aria-label={t('lore.library.uploadCover')} title={t('lore.library.uploadCover')} onClick={() => onCover(item.id, 'upload')}><Upload /></Button>
+              <Button size="icon-sm" variant="ghost" disabled={!imageConfigured || !item.enabled} aria-label={genLabel} title={genHint} onClick={() => onCover(item.id, 'generate')}><Sparkles /></Button>
             </div>
           )}
         </CardContent>
       )}
     </LoreItemCard>
   )
-}
+})
 
 function CategoryManagerDialog({ projectId }: { projectId: string }) {
   const { t } = useTranslation(), client = useQueryClient(), { categories, isPending, isError } = useLoreCategories(projectId)

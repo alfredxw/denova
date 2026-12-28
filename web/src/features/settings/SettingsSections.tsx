@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { ChevronDown, ChevronUp, Loader2, Plus, TerminalSquare, Trash2, Volume2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { SettingsFieldRow } from '@/components/forms/settings-field-row'
@@ -70,7 +70,11 @@ export const SettingsSections = memo(function SettingsSections({ layered, draft,
     catch (error) { console.error('[settings] Failed to change the desktop data directory', error); toast.error(t('settings.paths.changeFailed')) }
     finally { setChangingDir(false) }
   }
-  const fmtDate = (v: string) => { const d = new Date(v); return Number.isNaN(d.getTime()) ? v : new Intl.DateTimeFormat(i18n.resolvedLanguage || undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d) }
+  const dateTimeFormat = useMemo(
+    () => new Intl.DateTimeFormat(i18n.resolvedLanguage || undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+    [i18n.resolvedLanguage],
+  )
+  const fmtDate = (v: string) => { const d = new Date(v); return Number.isNaN(d.getTime()) ? v : dateTimeFormat.format(d) }
 
   const setField = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft(d => ({ ...d, [k]: v }))
   const setLabField = <K extends keyof LabSettings>(k: K, v: LabSettings[K]) => setDraft(d => ({ ...d, labs: { ...d.labs, [k]: v } }))
@@ -149,7 +153,7 @@ export const SettingsSections = memo(function SettingsSections({ layered, draft,
       <>
         {boolF('terminal_enabled', 'settings.terminal.enabled')}
         <TerminalShellField value={draft.terminal_shell} inherited={inherited.terminal_shell} windows={layered?.runtime?.goos === 'windows'} onChange={v => setField('terminal_shell', v)} />
-        <TerminalCommandsEditor commands={(draft.terminal_commands ?? effective.terminal_commands ?? []).map(c => ({ ...c }))} onChange={v => setField('terminal_commands', v)} />
+        <TerminalCommandsEditor commands={draft.terminal_commands ?? effective.terminal_commands ?? []} onChange={v => setField('terminal_commands', v)} />
         {numF('terminal_max_sessions', 'settings.terminal.maxSessions', 1, 64)}{numF('terminal_scrollback_kb', 'settings.terminal.scrollbackKB', 1, 4096)}
         <HintBox>{t('settings.terminal.hint')}</HintBox>
         {layered?.runtime?.goos !== 'windows' && (

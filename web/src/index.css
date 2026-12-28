@@ -547,8 +547,7 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 
 /* Elevated surfaces for floating game stage controls and composers without per-frame backdrop blur over scrolling lists. */
 :is(.nova-story-stage-controls, .nova-story-console-toggle, .nova-story-choice-panel) {
-  background: color-mix(in srgb, var(--nova-surface) 88%, transparent);
-  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--nova-surface) 92%, transparent);
 }
 :is(.nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
   background: color-mix(in srgb, var(--nova-surface) 94%, transparent);
@@ -876,7 +875,7 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
     background: linear-gradient(180deg, color-mix(in srgb, var(--nova-text) 4%, transparent), transparent 3rem), color-mix(in srgb, var(--nova-surface) 50%, transparent);
     box-shadow: inset 0 1px 0 color-mix(in srgb, var(--nova-text) 5%, transparent), 0 4px 14px rgba(0, 0, 0, 0.1);
   }
-  & .story-state-ledger__navigation { background: transparent; backdrop-filter: blur(12px); }
+  & .story-state-ledger__navigation { background: color-mix(in srgb, var(--nova-surface) 86%, transparent); }
   & .nova-tool-surface { --nova-hover: color-mix(in srgb, var(--nova-surface-3) 25%, transparent); }
   & .nova-tool-surface .nova-tool-surface { background: transparent; box-shadow: none; }
   & .story-state-ledger__section[data-decorated] { border-color: color-mix(in srgb, var(--nova-text) 9%, transparent); background: color-mix(in srgb, var(--nova-text) 3%, transparent); }

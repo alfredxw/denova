@@ -32,7 +32,7 @@ export function ContextCompactionBlock({ message }: { message: ContextCompaction
 
   return (
     <div className="flex justify-start">
-      <div className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)] backdrop-blur">
+      <div className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)]">
         <div className="flex min-w-0 items-start gap-2 px-3 py-2.5">
           <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]" aria-label={t(`chat.contextCompaction.status.${status}`)}>
             {isRunning ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : status === 'success' ? <CheckCircle2 className="h-3.5 w-3.5 text-[var(--nova-accent-green)]" /> : <Circle className="h-3.5 w-3.5 text-[var(--nova-danger)]" />}
@@ -120,7 +120,7 @@ function PlanShell({ icon, title, badge, children }: { icon: ReactNode; title: s
   return (
     <div className="flex justify-start">
       <Collapsible asChild defaultOpen data-slot="plan">
-        <Card className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)] backdrop-blur">
+        <Card className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)]">
           <CardHeader data-slot="plan-header" className="flex flex-row items-center justify-between gap-2 border-b border-[var(--nova-border)] px-3 py-2.5">
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]">{icon}</span>
             <span className="min-w-0 flex-1 text-sm font-medium text-[var(--nova-text)]">{title}</span>

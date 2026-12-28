@@ -24,7 +24,7 @@ import type { PersistedUserSettingsController } from '@/hooks/usePersistedUserSe
 import { useSkillCommands } from '@/hooks/useSkillCommands'
 import { BUILTIN_WRITING_SKILLS, DEFAULT_WRITING_SKILL, resolveWritingSkillSelection, useWritingSkillOptions, type WritingSkillOption } from '@/hooks/useWritingSkillOptions'
 import { resolveAgentAskAndRefresh } from '@/lib/agent-ask'
-import { agentSubAgentSessionKey, agentViewAskID, agentViewContent, buildAgentMessageViews, selectAgentTokenUsageRecords, type AgentMessageView, type AgentPartRef } from '@/lib/agent-message-view'
+import { agentSubAgentSessionKey, agentViewAskID, agentViewContent, selectAgentTokenUsageRecords, type AgentMessageView, type AgentPartRef, type AgentTokenUsageRecord } from '@/lib/agent-message-view'
 import { localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import { APIError, createVersion, versionQueryKeys, type ActiveChatTask, type AgentAskAnswer, type AgentAskResolution, type AgentRuntimeQueuedCommand, type ChapterIllustration, type ChapterSummary, type ContextAnalysis, type IDEContext, type SessionSummary, type TextSelection } from '@/lib/api'
@@ -47,6 +47,9 @@ export type AgentPanelChrome = 'panel' | 'workbench'
 
 const WRITING_AGENT_INIT_EVENT = 'nova:writing-agent-init'
 const StableMessageList = memo(MessageList)
+const EMPTY_STRING_ARRAY: string[] = []
+const EMPTY_LORE_SUGGESTIONS: ReferencePickerItem[] = []
+const EMPTY_QUEUED_COMMANDS: AgentRuntimeQueuedCommand[] = []
 
 export const WRITING_COMPOSER_SETTING_DEFAULTS = {
   ide_story_teller_id: DEFAULT_NARRATIVE_STYLE_ID,
@@ -202,7 +205,14 @@ function AgentPanelComponent({
   const writingSkillOptions = useWritingSkillOptions(projectId, skillCatalogEnabled)
   const writingSkill = useMemo(() => resolveWritingSkillSelection(persistedSettings.values.writing_skill_default, writingSkillOptions), [persistedSettings.values.writing_skill_default, writingSkillOptions])
   const changeGroupsQuery = useProjectChangeGroups(active && projectId && activeSessionId && !sessionDraft ? projectId : '', { sessionID: activeSessionId })
-  const tokenUsageMessages = useMemo(() => selectAgentTokenUsageRecords(messages), [messages])
+  const prevTokenUsageRef = useRef<AgentTokenUsageRecord[]>([])
+  const tokenUsageMessages = useMemo(() => {
+    const next = selectAgentTokenUsageRecords(messages)
+    const prev = prevTokenUsageRef.current
+    if (prev.length === next.length && prev.every((item, idx) => item === next[idx])) return prev
+    prevTokenUsageRef.current = next
+    return next
+  }, [messages])
 
   const effectiveConversationBinding = useMemo<ConversationConfigBinding | undefined>(
     () => conversationBinding ?? (activeSessionId ? { mode: generalAgent ? 'agent_chat' : 'writing', project_id: projectId, session_id: activeSessionId } : undefined),
@@ -214,8 +224,10 @@ function AgentPanelComponent({
   const activeRunID = useMemo(() => {
     if (!isExecutionActive) return ''
     if (runtimeProjection?.active_operation_id?.trim()) return runtimeProjection.active_operation_id.trim()
-    const views = buildAgentMessageViews(messages)
-    for (let i = views.length - 1; i >= 0; i -= 1) if (!views[i].metadata.subagent && views[i].metadata.run_id) return views[i].metadata.run_id || ''
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]?.metadata
+      if (m && !m.subagent && m.run_id) return m.run_id
+    }
     return ''
   }, [isExecutionActive, messages, runtimeProjection?.active_operation_id])
 
@@ -253,13 +265,13 @@ function AgentPanelComponent({
   useEffect(() => { pendingWritingInitRef.current = null }, [workspace])
   useEffect(() => { setFallbackSubAgentSession(null) }, [activeSessionId])
 
-  const handleAnalyzeContext = async (message: string) => {
+  const handleAnalyzeContext = useCallback(async (message: string) => {
     setAnalysisState((s) => ({ ...s, loading: true, error: null, data: null }))
     try {
       const data = await onAnalyzeContext(message, generalAgent ? { pageContext: page?.context } : { writingSkill: page ? undefined : writingSkill, pageContext: page?.context, ideContext, imagePresetId, tellerId: ideTellerId })
       setAnalysisState((s) => ({ ...s, loading: false, data }))
     } catch (e) { setAnalysisState((s) => ({ ...s, loading: false, error: (e as Error).message, data: null })) }
-  }
+  }, [generalAgent, ideContext, ideTellerId, imagePresetId, onAnalyzeContext, page, writingSkill])
 
   const openSubAgentSession = useCallback((message: AgentMessageView) => {
     const key = agentSubAgentSessionKey(message)
@@ -280,7 +292,7 @@ function AgentPanelComponent({
       content: <AgentChangeSummaryCard projectId={projectId} summary={summary} disabled={isExecutionActive} eagerPreload={!isExecutionActive && index === 0} onReview={(tid, gid) => onOpenChangeReview?.(tid, gid)} onWorkspaceChanged={onWorkspaceChanged} />,
     })), [activeRunID, changeGroupsQuery.data, isExecutionActive, onOpenChangeReview, onWorkspaceChanged, projectId])
 
-  const sendWithWritingSkill = async (message: string, inputOptions?: InputAreaSendOptions) => {
+  const sendWithWritingSkill = useCallback(async (message: string, inputOptions?: InputAreaSendOptions) => {
     const snapshot = message.trim().match(/^\/snapshot(?:\s+([\s\S]*))?$/)
     if (snapshot) {
       const toastID = toast.loading(t('versions.saving'))
@@ -317,20 +329,28 @@ function AgentPanelComponent({
     })
     if (accepted) onStart(); else onError()
     return accepted
-  }
+  }, [generalAgent, ideContext, ideTellerId, imagePresetId, loreReferenceLabels, onCreateSession, onReviewFeedbackSubmissionFailed, onReviewFeedbackSubmitted, onSend, page, persistedSettings.loading, projectId, queryClient, reviewFeedback, sessionControlsDisabled, t, writingSkill])
 
-  const runGoalMutation = async (mutate: () => Promise<unknown>, stopIfActive = true) => {
+  const runGoalMutation = useCallback(async (mutate: () => Promise<unknown>, stopIfActive = true) => {
     if (!(await mutate())) { toast.error(t('chat.goal.updateFailed')); return false }
     if (stopIfActive && isExecutionActive) onStop()
     return true
-  }
+  }, [isExecutionActive, onStop, t])
 
-  const submitGoal = async (objective: string, inputOptions?: InputAreaSendOptions) => {
+  const submitGoal = useCallback(async (objective: string, inputOptions?: InputAreaSendOptions) => {
     if (objective.trim() === '/new' || /^\/snapshot(?:\s|$)/.test(objective.trim())) return sendWithWritingSkill(objective, inputOptions)
     if (planMode) onPlanModeChange(false)
     if (!(await runGoalMutation(() => conversationGoal.set(objective), false))) return false
     return sendWithWritingSkill(objective, inputOptions)
-  }
+  }, [conversationGoal.set, onPlanModeChange, planMode, runGoalMutation, sendWithWritingSkill])
+
+  const handleGoalPause = useCallback(() => { void runGoalMutation(conversationGoal.pause) }, [conversationGoal.pause, runGoalMutation])
+  const handleGoalClear = useCallback(() => { void runGoalMutation(conversationGoal.clear) }, [conversationGoal.clear, runGoalMutation])
+  const handleInputPrefillConsumed = useCallback(() => setInputPrefill(null), [])
+  const handleContextAnalyzeAction = useCallback(() => {
+    setAnalysisState((s) => ({ ...s, open: true }))
+    void handleAnalyzeContext(CONTEXT_ANALYSIS_SIMULATED_MESSAGE)
+  }, [handleAnalyzeContext])
 
   const returnQueuedCommandToEditor = useCallback(async (item: AgentRuntimeQueuedCommand) => {
     const prompt = await onEditQueuedCommand?.(item)
@@ -352,7 +372,7 @@ function AgentPanelComponent({
 
   const attachmentScope = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : undefined), [activeSessionId])
   const contentClassName = dockedChrome ? undefined : 'mx-auto w-full max-w-[56rem]'
-  const afterContent = recoveryFailed || runtimeProjection?.phase === 'suspended' || lastRuntimeFailure ? (
+  const afterContent = useMemo(() => (recoveryFailed || runtimeProjection?.phase === 'suspended' || lastRuntimeFailure ? (
     <>
       {recoveryFailed && (
         <div role="alert" className="rounded-lg border border-[var(--nova-danger-border)] bg-[var(--nova-danger-bg)] px-3 py-2 text-xs text-[var(--nova-danger)]">
@@ -363,7 +383,28 @@ function AgentPanelComponent({
       <AgentTaskControls suspended={runtimeProjection?.phase === 'suspended'} pending={commandSubmitting || abortPending} onResume={onResumeTask} onAbort={onStop} />
       {lastRuntimeFailure && <div role="alert" className="whitespace-pre-wrap break-words rounded-lg border border-[var(--nova-danger-border)] bg-[var(--nova-danger-bg)] px-3 py-2 text-xs leading-relaxed text-[var(--nova-danger)]">{t('chat.activity.requestFailed', { error: lastRuntimeFailure })}</div>}
     </>
-  ) : null
+  ) : null), [abortPending, commandSubmitting, lastRuntimeFailure, onResumeTask, onRetryRecovery, onStop, recoveryFailed, runtimeProjection?.phase, t])
+
+  const composerSettingsControl = useMemo(() => (
+    <>
+      {quickPrompts.menuItem}
+      {!generalAgent && !page && (
+        <WritingComposerMenus
+          enabled={Boolean(workspace) && !persistedSettings.loading} imagePresets={imagePresets} imagePresetID={imagePresetId}
+          tellers={tellers} tellerID={ideTellerId} writingSkills={writingSkillOptions} writingSkill={writingSkill}
+          persistedSettings={persistedSettings} projectId={projectId} streaming={isStreaming}
+        />
+      )}
+    </>
+  ), [generalAgent, ideTellerId, imagePresetId, imagePresets, isStreaming, page, persistedSettings, projectId, quickPrompts.menuItem, tellers, workspace, writingSkill, writingSkillOptions])
+
+  const draftKey = useMemo(() => JSON.stringify(['chat', projectId, activeSessionId, composerDraftScope ?? '']), [activeSessionId, composerDraftScope, projectId])
+  const queuedCommands = runtimeProjection?.queue ?? EMPTY_QUEUED_COMMANDS
+  const effectiveLoreReferences = generalAgent && !page ? EMPTY_STRING_ARRAY : loreReferences
+  const effectiveLoreSuggestions = generalAgent && !page ? EMPTY_LORE_SUGGESTIONS : loreSuggestions
+  const effectiveStyleScenes = generalAgent ? EMPTY_STRING_ARRAY : styleScenes
+  const effectiveStyleSceneSuggestions = generalAgent ? EMPTY_STRING_ARRAY : styleSceneSuggestions
+  const stopHandler = runtimeRecovering || recoveryPaused || !supportsRuntimeOperation(agentSelectionConfig.snapshot, 'pause') ? onStop : onSuspend || onStop
 
   const chatPane = initializing ? (
     <LoadingState label={t('router.loading')} layout="conversation" className="h-full min-h-0" />
@@ -388,39 +429,28 @@ function AgentPanelComponent({
       </motion.div>
       <InputArea
         page={page} autoFocus={active && sessionDraft && chrome === 'workbench'} onSend={sendWithWritingSkill} attachmentsEnabled
-        onStop={runtimeRecovering || recoveryPaused || !supportsRuntimeOperation(agentSelectionConfig.snapshot, 'pause') ? onStop : onSuspend || onStop}
+        onStop={stopHandler}
         disabled={sessionTransitionPending} sendBlocked={persistedSettings.loading || sessionTransitionPending || recoveryFailed}
         generationActive={isStreaming} resumeAvailable={!isStreaming && Boolean(runtimeProjection?.pending_interruption_id?.trim())}
-        queuedCommands={runtimeProjection?.queue || []}
+        queuedCommands={queuedCommands}
         activeOperationID={runtimeProjection?.active || runtimeProjection?.phase === 'suspended' ? runtimeProjection.active_operation_id : ''}
         queueActionPendingCommandID={queueActionPendingCommandID} onQueuedCommandSteer={onSteerQueuedCommand}
         onQueuedCommandDelete={onDeleteQueuedCommand} onQueuedCommandEdit={returnQueuedCommandToEditor}
         abortPending={abortPending} commandSubmitting={commandSubmitting} activeControlsDisabled={activeControlsDisabled}
         activeStopDisabled={activeControlsDisabled && !recoveryAbortAvailable} planMode={planMode} onTogglePlanMode={onPlanModeToggle}
         goal={conversationGoal.goal} goalPending={conversationGoal.saving} onGoalSubmit={submitGoal}
-        onGoalPause={() => void runGoalMutation(conversationGoal.pause)} onGoalClear={() => void runGoalMutation(conversationGoal.clear)}
-        draftKey={JSON.stringify(['chat', projectId, activeSessionId, composerDraftScope ?? ''])} persistDraft={Boolean(projectId && activeSessionId && !sessionDraft)}
-        inputPrefill={inputPrefill} onInputPrefillConsumed={() => setInputPrefill(null)} referencedFiles={references} onReferenceRemove={onReferenceRemove}
-        fileSuggestions={fileSuggestions} loreReferences={generalAgent && !page ? [] : loreReferences} loreReferenceLabels={loreReferenceLabels}
-        onLoreReferenceAdd={onLoreReferenceAdd} onLoreReferenceRemove={onLoreReferenceRemove} loreSuggestions={generalAgent && !page ? [] : loreSuggestions}
-        styleScenes={generalAgent ? [] : styleScenes} onStyleSceneAdd={onStyleSceneAdd} onStyleSceneRemove={onStyleSceneRemove}
-        styleSceneSuggestions={generalAgent ? [] : styleSceneSuggestions} textSelections={textSelections} onTextSelectionRemove={onTextSelectionRemove}
+        onGoalPause={handleGoalPause} onGoalClear={handleGoalClear}
+        draftKey={draftKey} persistDraft={Boolean(projectId && activeSessionId && !sessionDraft)}
+        inputPrefill={inputPrefill} onInputPrefillConsumed={handleInputPrefillConsumed} referencedFiles={references} onReferenceRemove={onReferenceRemove}
+        fileSuggestions={fileSuggestions} loreReferences={effectiveLoreReferences} loreReferenceLabels={loreReferenceLabels}
+        onLoreReferenceAdd={onLoreReferenceAdd} onLoreReferenceRemove={onLoreReferenceRemove} loreSuggestions={effectiveLoreSuggestions}
+        styleScenes={effectiveStyleScenes} onStyleSceneAdd={onStyleSceneAdd} onStyleSceneRemove={onStyleSceneRemove}
+        styleSceneSuggestions={effectiveStyleSceneSuggestions} textSelections={textSelections} onTextSelectionRemove={onTextSelectionRemove}
         reviewFeedback={reviewFeedback} onReviewFeedbackOpen={onReviewFeedbackOpen} onReviewFeedbackRemove={onReviewFeedbackRemove}
         skills={skillCommands} quickPrompts={quickPrompts.commands}
-        onContextAnalyze={sessionDraft ? undefined : () => { setAnalysisState((s) => ({ ...s, open: true })); void handleAnalyzeContext(CONTEXT_ANALYSIS_SIMULATED_MESSAGE) }}
+        onContextAnalyze={sessionDraft ? undefined : handleContextAnalyzeAction}
         tokenUsageMessages={tokenUsageMessages} agentKey={generalAgent ? 'general' : 'ide'} workspace={workspace} conversationBinding={effectiveConversationBinding}
-        composerSettingsControl={(
-          <>
-            {quickPrompts.menuItem}
-            {!generalAgent && !page && (
-              <WritingComposerMenus
-                enabled={Boolean(workspace) && !persistedSettings.loading} imagePresets={imagePresets} imagePresetID={imagePresetId}
-                tellers={tellers} tellerID={ideTellerId} writingSkills={writingSkillOptions} writingSkill={writingSkill}
-                persistedSettings={persistedSettings} projectId={projectId} streaming={isStreaming}
-              />
-            )}
-          </>
-        )}
+        composerSettingsControl={composerSettingsControl}
         onboardingAnchor="agent-input" floating onHeightChange={setInputAreaHeight} contentClassName={contentClassName}
       />
     </div>

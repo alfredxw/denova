@@ -51,6 +51,7 @@ export function MarkdownContentEditor({
   const initialModeRef = useRef(mode), renderedModeRef = useRef(mode), modeRef = useRef(mode)
   modeRef.current = mode
   const searchStateRef = useRef<SearchState>({ query: '', index: 0, useRegex: false })
+  const [hasSelection, setHasSelection] = useState(false)
   const [reviewPortalTargets, setReviewPortalTargets] = useState<DocumentReviewPortalTarget[]>([])
   const containerRef = useRef<HTMLDivElement>(null)
   const reviewAnnotationsRef = useRef<DocumentReviewAnnotationsHandle>(null)
@@ -133,6 +134,18 @@ export function MarkdownContentEditor({
     if (matches.length > 0) selectSearchMatch(editor, matches[0])
   }, [editor, highlightQuery, mode])
 
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const syncSelection = () => {
+      const next = !editor.state.selection.empty
+      setHasSelection((cur) => (cur === next ? cur : next))
+    }
+    syncSelection()
+    editor.on('selectionUpdate', syncSelection)
+    editor.on('update', syncSelection)
+    return () => { editor.off('selectionUpdate', syncSelection); editor.off('update', syncSelection) }
+  }, [editor])
+
   const inlineEditEnabled = Boolean(inlineEditConfig && projectId && !readOnly && mode === 'rich')
   const inlineEdit = useTipTapInlineEdit({ editor, containerRef, enabled: inlineEditEnabled, isMarkdown: true, resetKey: `${projectId}:${mode}:${String(readOnly)}`, loreItems: inlineEditConfig?.loreItems ?? [] })
   openInlineEditRef.current = inlineEdit.openFromCurrentSelection
@@ -160,7 +173,7 @@ export function MarkdownContentEditor({
       {editor && inlineEdit.session && inlineEditConfig && (
         <InlineEditPopover projectId={projectId} mode={inlineEditConfig.mode} {...inlineEdit.session} containerRef={containerRef} onApply={inlineEdit.apply} onClose={inlineEdit.close} />
       )}
-      {editor && !inlineEdit.isOpen && (review || selectionLeadingAction) && (
+      {editor && hasSelection && !inlineEdit.isOpen && (review || selectionLeadingAction) && (
         <SelectionToolbar editor={editor} mode="comment" leadingAction={selectionLeadingAction} onAction={review ? () => reviewAnnotationsRef.current?.startSelectionComment() : undefined} />
       )}
     </div>

@@ -215,10 +215,10 @@ export function WritingDocumentEditor({
     setSourceWordWrap((cur) => { const next = !cur; persistProjectFileEditorPreferences({ wordWrap: next }); return next })
   }, [])
 
-  const sourceDocument = useMemo<ProjectFileDocument | null>(() => fileName ? ({
+  const sourceDocument = useMemo<ProjectFileDocument | null>(() => (editorMode === 'source' && fileName ? ({
     project_id: projectId, path: fileName, content, revision, kind: 'text', mime_type: 'text/markdown',
     size: new TextEncoder().encode(content).byteLength, editable: true,
-  }) : null, [content, fileName, projectId, revision])
+  }) : null), [content, editorMode, fileName, projectId, revision])
 
   const { saveStatus, externalConflict, externalConflictSaving, handleSave, flushCurrentDraft, loadExternalVersion, keepLocalVersion } = useEditorDraftPersistence({
     active, workspace: projectId, fileName, content, revision, editor: draftAdapter, editorContainerRef,

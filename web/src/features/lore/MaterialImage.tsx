@@ -14,6 +14,6 @@ export function MaterialImage({ src, alt, className, focus }: { src: string; alt
       </span>
     )
   }
-  const shared = { src, alt, className, loading: 'lazy' as const, referrerPolicy: 'no-referrer' as const, onError: () => setFailed(true) }
+  const shared = { src, alt, className, loading: 'lazy' as const, decoding: 'async' as const, referrerPolicy: 'no-referrer' as const, onError: () => setFailed(true) }
   return focus ? <CoverImage {...shared} focus={focus} /> : <img {...shared} />
 }

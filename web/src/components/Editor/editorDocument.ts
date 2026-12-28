@@ -141,8 +141,29 @@ export function updateCharacterStats(editor: Editor, setSelected: (v: number) =>
   setSelected(empty ? 0 : countTextCharacters(editor.state.doc.textBetween(from, to, '\n')))
 }
 
-export function countTextCharacters(text: string) {
-  return text.length - (text.match(/\s|[\ud800-\udbff][\udc00-\udfff]/g)?.length ?? 0)
+function isJSWhitespace(code: number): boolean {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d)
+  if (code < 0xa0) return false
+  if (code === 0xa0 || code === 0x1680 || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff) return true
+  return code >= 0x2000 && code <= 0x200a
+}
+
+export function countTextCharacters(text: string): number {
+  const len = text.length
+  let count = len
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i)
+    if (isJSWhitespace(code)) {
+      count -= 1
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        count -= 1
+        i += 1
+      }
+    }
+  }
+  return count
 }
 
 /** Returns the 1-based top-level block line number at a ProseMirror document position. */

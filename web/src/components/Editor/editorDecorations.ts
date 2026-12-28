@@ -21,6 +21,8 @@ const DEFERRED_REBUILD_MIN_SIZE = 32 * 1024
 const EXCLUDED_BLOCKS = new Set(['codeBlock'])
 const EXCLUDED_MARKS = new Set(['code', 'link'])
 
+const SEARCH_DOC_REBUILD_DEBOUNCE_MS = 120
+
 /** Highlight search matches in ProseMirror decorations. */
 export function createSearchHighlightExtension(searchStateRef: { current: SearchState }) {
   return Extension.create({
@@ -30,12 +32,32 @@ export function createSearchHighlightExtension(searchStateRef: { current: Search
       state: {
         init: (_, s) => createSearchDecorations(s.doc, searchStateRef.current, false),
         apply: (tr, prev, _o, next) => {
-          if (tr.docChanged) return createSearchDecorations(next.doc, searchStateRef.current, false)
-          if (tr.getMeta(searchPluginKey)) return createSearchDecorations(next.doc, searchStateRef.current, true)
-          return prev.map(tr.mapping, tr.doc)
+          const meta = tr.getMeta(searchPluginKey)
+          if (meta) return createSearchDecorations(next.doc, searchStateRef.current, meta !== 'rescan')
+          if (!searchStateRef.current.query.trim()) return prev === DecorationSet.empty ? prev : DecorationSet.empty
+          if (tr.docChanged) return prev.map(tr.mapping, next.doc)
+          return prev
         },
       },
       props: { decorations: (s) => searchPluginKey.getState(s) ?? DecorationSet.empty },
+      view: () => {
+        let timer: ReturnType<typeof setTimeout> | null = null
+        return {
+          update: (view, prevState) => {
+            if (view.state.doc === prevState.doc || !searchStateRef.current.query.trim()) return
+            if (timer !== null) clearTimeout(timer)
+            timer = setTimeout(() => {
+              timer = null
+              if (!searchStateRef.current.query.trim()) return
+              searchStateRef.current = { ...searchStateRef.current, matches: undefined }
+              view.dispatch(view.state.tr.setMeta(searchPluginKey, 'rescan').setMeta('addToHistory', false))
+            }, SEARCH_DOC_REBUILD_DEBOUNCE_MS)
+          },
+          destroy: () => {
+            if (timer !== null) { clearTimeout(timer); timer = null }
+          },
+        }
+      },
     })],
   })
 }

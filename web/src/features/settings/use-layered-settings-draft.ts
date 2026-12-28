@@ -13,9 +13,29 @@ type SnapshotSource = { kind: 'load' } | { kind: 'own-save' | 'partial-save'; la
 
 const errMsg = (e: unknown) => e instanceof Error ? e.message : String(e)
 const stableStringify = (value: unknown): string => {
-  const sort = (v: unknown): unknown => Array.isArray(v) ? v.map(sort) : !v || typeof v !== 'object' ? v
-    : Object.fromEntries(Object.keys(v as Record<string, unknown>).sort().map(k => [k, sort((v as Record<string, unknown>)[k])]))
-  return JSON.stringify(sort(value))
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) {
+    let out = '['
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ','
+      const item = value[i]
+      out += item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : stableStringify(item)
+    }
+    return `${out}]`
+  }
+  const rec = value as Record<string, unknown>
+  const keys = Object.keys(rec).sort()
+  let out = '{'
+  let first = true
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    const v = rec[k]
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue
+    if (!first) out += ','
+    first = false
+    out += `${JSON.stringify(k)}:${stableStringify(v)}`
+  }
+  return `${out}}`
 }
 
 function useSettingsLayerAutoSave(options: {

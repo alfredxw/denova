@@ -60,7 +60,9 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
 
   const summaryQuery = useQuery({ queryKey: [...versionQueryKeys.diff(projectId, targetVersion?.id ?? '', comparison), 'initial'], queryFn: () => getVersionDiff(projectId, targetVersion!.id, undefined, comparison, 'initial'), enabled: Boolean(enabled && targetVersion) })
   const summary = targetVersion ? summaryQuery.data ?? null : null
-  const partial = summary?.files_complete === false, diffComparison = summary?.comparison ?? 'parent', summaryRevision = summaryQuery.dataUpdatedAt
+  const partial = summary?.files_complete === false, diffComparison = summary?.comparison ?? 'parent'
+  // Parent comparisons are immutable snapshots; only workspace comparisons need a refresh revision key.
+  const summaryRevision = diffComparison === 'workspace' ? summaryQuery.dataUpdatedAt : `${summary?.base_version?.id ?? ''}:${summary?.version.id ?? ''}`
   const contentKey = [...versionQueryKeys.diff(projectId, targetVersion?.id ?? '', diffComparison), summaryRevision]
   const completeQuery = useQuery({ queryKey: [...contentKey, 'complete'], queryFn: () => getVersionDiff(projectId, targetVersion!.id, undefined, diffComparison), enabled: Boolean(visible && targetVersion && partial), staleTime: Infinity })
   const effectiveSummary = partial ? completeQuery.data ?? summary : summary
@@ -220,7 +222,7 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
             <div className="space-y-3 pb-2">
               {filteredGroups.map((group) => (
                 <div key={group.date}>
-                  <div className="sticky top-0 z-10 bg-background/95 px-1 py-1 text-[10px] font-medium text-muted-foreground backdrop-blur">{group.date}</div>
+                  <div className="sticky top-0 z-10 bg-background px-1 py-1 text-[10px] font-medium text-muted-foreground">{group.date}</div>
                   <div className="space-y-0.5">
                     {group.versions.map((v) => {
                       const selected = selectedKey === v.id

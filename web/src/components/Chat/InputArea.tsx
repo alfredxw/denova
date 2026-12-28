@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BarChart3, ChevronDown, ChevronUp, ClipboardList, ImageIcon, List, Loader2, Paperclip, Pause, PenLine, ScrollText, Target, Trash2, X, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
@@ -125,7 +125,7 @@ function AgentGoalCard({ goal, disabled = false, pending = false, onEdit, onPaus
   )
 }
 
-export function InputArea({
+export const InputArea = memo(function InputArea({
   page, autoFocus = false, onSend, onStop, disabled, generationActive, resumeAvailable = false,
   queuedCommands = [], activeOperationID = '', queueActionPendingCommandID = '',
   onQueuedCommandSteer, onQueuedCommandDelete, onQueuedCommandEdit, abortPending = false,
@@ -186,6 +186,7 @@ export function InputArea({
   const hasReviewFeedback = Boolean(reviewFeedback && reviewFeedbackCommentCount(reviewFeedback) > 0)
   const canResume = resumeAvailable && !goalMode
   const hasReferences = textSelections.length > 0 || hasReviewFeedback || attachments.items.length > 0
+  const knownSkillNames = useMemo(() => skills.map((s) => s.name), [skills])
   const knownFileTokens = useMemo(() => Array.from(new Set([...fileSuggestions, ...referencedFiles])), [fileSuggestions, referencedFiles])
   const knownLoreTokens = useMemo(() => {
     const byID = new Map(loreSuggestions.map((i) => [i.value, i.label]))
@@ -359,7 +360,7 @@ export function InputArea({
                 if (token.kind === 'lore' && loreReferences.includes(token.value)) onLoreReferenceRemove?.(token.value)
                 if (token.kind === 'style' && styleScenes.includes(token.value)) onStyleSceneRemove?.(token.value)
               }}
-              onEditorKeyDown={handleKeyDown} knownSkills={skills.map((s) => s.name)} knownFiles={knownFileTokens} knownLore={knownLoreTokens}
+              onEditorKeyDown={handleKeyDown} knownSkills={knownSkillNames} knownFiles={knownFileTokens} knownLore={knownLoreTokens}
               knownStyleScenes={styleSceneSuggestions} externalTokens={externalTokens}
               placeholder={disabled ? (disabledPlaceholder ?? t('chat.input.disabledPlaceholder')) : goalMode ? t('chat.goal.placeholder') : (placeholder ?? defaultPlaceholder)}
               disabled={disabled} rows={1} minRows={1} maxRows={isMobile ? 5 : 10} multilineMode="always" enterKeyHint={isMobile ? 'enter' : 'send'}
@@ -412,4 +413,4 @@ export function InputArea({
       </div>
     </div>
   )
-}
+})

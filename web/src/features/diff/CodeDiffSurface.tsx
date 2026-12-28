@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { DEFAULT_THEMES, parseDiffFromFile } from '@pierre/diffs'
 import { CodeView, type CodeViewHandle, type CodeViewItem, type DiffLineAnnotation, type FileDiffMetadata, type SelectedLineRange } from '@pierre/diffs/react'
 import { createFileTreeIconResolver, getBuiltInSpriteSheet, type FileTreeRowDecoration } from '@pierre/trees'
@@ -15,9 +15,39 @@ import type { MultiFileDiffNavigation } from './use-multi-file-diff-navigation'
 import '@/features/changes/review/review-diff.css'
 
 export const LARGE_DIFF_LINE_LIMIT = 3_000
+const PARSE_CACHE_MAX_ENTRIES = 48
+const VERSION_CACHE_MAX_ENTRIES = 128
+const DIFF_ICON_SPRITE_ID = 'nova-pierre-file-icon-sprite'
 const REVIEW_GUTTER_CSS = '[data-gutter-utility-slot]{overflow:hidden}[data-utility-button]{margin-right:0}'
 const fileIconResolver = createFileTreeIconResolver({ set: 'complete', colored: true })
-const fileIconSprite = getBuiltInSpriteSheet('complete')
+let cachedFileIconSprite: string | null = null
+
+function ensureDiffIconSpriteMounted() {
+  if (typeof document === 'undefined' || document.getElementById(DIFF_ICON_SPRITE_ID)) return
+  if (cachedFileIconSprite === null) cachedFileIconSprite = getBuiltInSpriteSheet('complete')
+  const host = document.createElement('span')
+  host.id = DIFF_ICON_SPRITE_ID
+  host.setAttribute('aria-hidden', 'true')
+  host.className = 'absolute size-0 overflow-hidden'
+  host.innerHTML = cachedFileIconSprite
+  document.body.appendChild(host)
+}
+
+function countLines(text: string): number {
+  let lines = 1
+  for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) lines += 1
+  return lines
+}
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number) {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 
 export interface CodeDiffSurfaceFile extends DiffFileDocument { unavailableContent?: string }
 
@@ -40,12 +70,14 @@ export function CodeDiffSurface<Annotation>({ files, navigatorFiles, navigation,
   const parseCacheRef = useRef(new Map<string, ParsedCacheEntry>())
   const versionCacheRef = useRef(new Map<string, { signature: string; version: number }>())
 
+  useEffect(() => { ensureDiffIconSpriteMounted() }, [])
+
   const singleFileMode = useMemo(() => {
     if (singleFile) return true
     let lines = 0, bytes = 0
     for (const f of files) {
       bytes += f.before_content.length + f.after_content.length
-      lines += Math.max(f.before_content.split('\n').length, f.after_content.split('\n').length)
+      lines += Math.max(countLines(f.before_content), countLines(f.after_content))
       if (lines > LARGE_DIFF_LINE_LIMIT || bytes > 256_000) return true
     }
     return false
@@ -55,14 +87,17 @@ export function CodeDiffSurface<Annotation>({ files, navigatorFiles, navigation,
   const parsedFiles = useMemo(() => (singleFileMode ? files.slice(activeIndex, activeIndex + 1) : files).map((file) => {
     const beforeExists = file.before_exists !== false, afterExists = file.after_exists !== false
     const cached = parseCacheRef.current.get(file.path)
-    if (cached && cached.before === file.before_content && cached.after === file.after_content && cached.beforeExists === beforeExists && cached.afterExists === afterExists) return { ...cached, source: file }
+    if (cached && cached.before === file.before_content && cached.after === file.after_content && cached.beforeExists === beforeExists && cached.afterExists === afterExists) {
+      setBoundedMapEntry(parseCacheRef.current, file.path, cached, PARSE_CACHE_MAX_ENTRIES)
+      return { ...cached, source: file }
+    }
     const diff = parseDiffFromFile(
       beforeExists ? { name: file.path, contents: file.before_content, cacheKey: `${file.path}:before:${file.base_revision}` } : null,
       afterExists ? { name: file.path, contents: file.after_content, cacheKey: `${file.path}:after:${file.revision}` } : null,
     )
     const stats = diff.hunks.reduce((a, h) => ({ additions: a.additions + h.additionLines, deletions: a.deletions + h.deletionLines }), { additions: 0, deletions: 0 })
     const entry: ParsedCacheEntry = { source: file, diff, stats, before: file.before_content, after: file.after_content, beforeExists, afterExists }
-    parseCacheRef.current.set(file.path, entry)
+    setBoundedMapEntry(parseCacheRef.current, file.path, entry, PARSE_CACHE_MAX_ENTRIES)
     return entry
   }), [activeIndex, files, singleFileMode])
 
@@ -84,7 +119,7 @@ export function CodeDiffSurface<Annotation>({ files, navigatorFiles, navigation,
     const signature = `${source.base_revision}:${source.revision}:${collapsed ? 1 : 0}:${annotationRevisionByPath?.get(source.path) ?? ''}:${source.unavailableContent ?? ''}`
     const prev = versionCacheRef.current.get(source.path)
     const version = prev?.signature === signature ? prev.version : (prev?.version ?? 0) + 1
-    versionCacheRef.current.set(source.path, { signature, version })
+    setBoundedMapEntry(versionCacheRef.current, source.path, { signature, version }, VERSION_CACHE_MAX_ENTRIES)
     if (source.unavailableContent !== undefined) return { id: source.path, type: 'file', file: { name: source.path, contents: source.unavailableContent, cacheKey: `${source.path}:unavailable:${source.revision}` }, collapsed, version }
     const ann = annotationsByPath?.get(source.path)
     return { id: source.path, type: 'diff', fileDiff: diff, annotations: ann ? [...ann] : undefined, collapsed, version }
@@ -160,7 +195,6 @@ export function CodeDiffSurface<Annotation>({ files, navigatorFiles, navigation,
 
   return (
     <div className="nova-review-container min-h-0 flex-1">
-      <span aria-hidden="true" className="absolute size-0 overflow-hidden" dangerouslySetInnerHTML={{ __html: fileIconSprite }} />
       <div className="nova-review-layout flex h-full min-h-0">
         <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--nova-bg)]" aria-label={ariaLabel}>
           {files.length ? (

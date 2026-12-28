@@ -12,13 +12,15 @@ import {
   isAgentRunMetadataView,
   isAgentTraceView,
   selectAgentExecutionTimings,
+  shareAgentExecutionTimings,
   shareAgentMessageViews,
+  type AgentExecutionTiming,
   type AgentMessageView,
 } from '@/lib/agent-message-view'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import type { ChatAttachmentScope } from '@/lib/chat-attachments'
 import { cn } from '@/lib/utils'
-import { AgentChatListRow, buildAgentChatListItems, chatListItemNavigationAnchor, type AgentChatListItem, type AgentChatMessageActions } from './AgentChatListRow'
+import { AgentChatListRow, buildAgentChatListItems, chatListItemNavigationAnchor, shareAgentChatListItems, type AgentChatListItem, type AgentChatMessageActions } from './AgentChatListRow'
 import { AttachmentPreviewScopeProvider } from './ComposerAttachments'
 import { ToolInspectorHost, type InspectableToolMessage } from './ToolInspector'
 import { VirtualizedMessageState } from './VirtualizedMessageState'
@@ -119,12 +121,15 @@ function MessageListContent(props: MessageListProps) {
   const lastVisibleTurnAnchorRef = useRef('')
   const lastTurnScrollRequestIdRef = useRef<number | null>(null)
   const previousViews = useRef<AgentMessageView[]>([])
+  const previousListItems = useRef<AgentChatListItem[]>([])
+  const previousTimings = useRef<Map<string, AgentExecutionTiming>>(new Map())
   const views = useMemo(() => (previousViews.current = shareAgentMessageViews(previousViews.current, projection?.views ?? buildAgentMessageViews(messages))), [messages, projection?.views])
+  const viewsRef = useRef(views); viewsRef.current = views
   const [disclosures, setDisclosures] = useState<Record<string, boolean>>({})
   const liveRunIDs = useRef(new Set<string>())
   const initialPosition = projection?.initialPosition ?? 'end'
   const subAgentPresentation = projection?.subAgentPresentation ?? 'card'
-  const executionTimings = useMemo(() => selectAgentExecutionTimings(views), [views])
+  const executionTimings = useMemo(() => (previousTimings.current = shareAgentExecutionTimings(previousTimings.current, selectAgentExecutionTimings(views))), [views])
 
   const replyViews = views.slice(views.findLastIndex((v) => v.kind === 'user' || v.kind === 'clear') + 1)
   const hasActiveResponse = replyViews.some((v) =>
@@ -138,11 +143,11 @@ function MessageListContent(props: MessageListProps) {
   )
   const visibleActivityContent = hasActiveResponse ? '' : activityContent || (isStreaming && !hasFinalResponse ? t('chat.activity.thinking') : '')
 
-  const listItems = useMemo(() => buildAgentChatListItems({
+  const listItems = useMemo(() => (previousListItems.current = shareAgentChatListItems(previousListItems.current, buildAgentChatListItems({
     views, isStreaming, activeRunId, isExecutionActive, visibleActivityContent,
     collapseTraceGroups, groupSubAgentTimeline: Boolean(onOpenSubAgentSession),
     timelineAttachments, disclosures, activeTraceDisplay,
-  }), [activeTraceDisplay, disclosures, activeRunId, collapseTraceGroups, isExecutionActive, isStreaming, onOpenSubAgentSession, timelineAttachments, views, visibleActivityContent])
+  }))), [activeTraceDisplay, disclosures, activeRunId, collapseTraceGroups, isExecutionActive, isStreaming, onOpenSubAgentSession, timelineAttachments, views, visibleActivityContent])
 
   useLayoutEffect(() => {
     if ((isStreaming || isExecutionActive) && activeRunId) liveRunIDs.current.add(activeRunId)
@@ -342,10 +347,10 @@ function MessageListContent(props: MessageListProps) {
   }, [hasInitialContent, initialPosition, initialPositionKey, positionedKey, resolveMessageScroller, scrollLock.virtuosoRef, visible])
 
   const resolveInspectedMessage = useCallback((message: InspectableToolMessage) => {
-    const view = views.find((v) => v.partId === message.id && v.metadata.run_id === message.run_id && v.metadata.subagent_session_id === message.subagent_session_id)
+    const view = viewsRef.current.find((v) => v.partId === message.id && v.metadata.run_id === message.run_id && v.metadata.subagent_session_id === message.subagent_session_id)
     const current = view && agentViewToRenderMessage(view)
     return current && (current.role === 'tool_call' || current.role === 'tool_result' || current.role === 'ask') ? current : undefined
-  }, [views])
+  }, [])
 
   const computeItemKey = useCallback((index: number, item?: AgentChatListItem) => item?.key || listItemsRef.current[index - firstItemIndexRef.current]?.key || `agent-chat-item-${index}`, [])
 
@@ -372,7 +377,7 @@ function MessageListContent(props: MessageListProps) {
               type="button" data-nova-scroll-to-bottom aria-label={t('chat.action.scrollToBottom')}
               onPointerDown={(e) => { if (e.button === 0) { e.preventDefault(); scrollLock.scrollToBottom() } }}
               onClick={(e) => { if (e.detail === 0) scrollLock.scrollToBottom() }}
-              className="absolute z-30 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface)]/85 text-[var(--nova-text-faint)] opacity-80 shadow-[0_10px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl transition hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-ring)]"
+              className="absolute z-30 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface)]/95 text-[var(--nova-text-faint)] opacity-85 shadow-[0_10px_24px_rgba(0,0,0,0.16)] transition-[background-color,color,opacity] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-ring)]"
               style={{ bottom: typeof bottomPaddingPx === 'number' ? Math.max(24, bottomPaddingPx + 12) : 24, right: 24 }}
             >
               <ChevronDown className="h-3.5 w-3.5" />

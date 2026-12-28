@@ -30,6 +30,7 @@ export interface AgentSubAgentTimelineGroup { key: string; startIndex: number; v
 
 const itemViewCache = new WeakMap<AgentTimelineItem, AgentMessageView | null>()
 const renderMessagesCache = new WeakMap<AgentMessageView, ChatMessage | null>()
+const tokenUsageCache = new WeakMap<AgentTimelineItem, AgentTokenUsageRecord>()
 const SUBAGENT_STATUSES = new Set(['running', 'waiting_input', 'aborting', 'completed', 'failed', 'incomplete', 'blocked', 'aborted'])
 const ASK_STATUSES = new Set(['pending', 'answered', 'cancelled'])
 
@@ -108,13 +109,44 @@ function projectCurrentTodoPlans(views: AgentMessageView[]): AgentMessageView[] 
   return views.filter((_, i) => !projected.has(i) || visible.has(i))
 }
 
-export const selectAgentTokenUsageRecords = (messages: AgentUIMessage[]): AgentTokenUsageRecord[] =>
-  buildAgentMessageViews(messages).filter((v) => v.kind === 'token-usage').map((v) => ({
-    ...(v.data as AgentTokenUsageRecord), id: v.partId, role: 'token_usage' as const,
-    run_id: readString(v.data.run_id) || v.metadata.run_id,
-    agent_kind: readString(v.data.agent_kind) || v.metadata.agent_kind,
-    created_at: readString(v.data.created_at) || v.metadata.created_at,
-  }))
+export function selectAgentTokenUsageRecords(messages: AgentUIMessage[]): AgentTokenUsageRecord[] {
+  const records: AgentTokenUsageRecord[] = []
+  for (const item of messages) {
+    if (item.kind !== 'token_usage') continue
+    let record = tokenUsageCache.get(item)
+    if (!record) {
+      const data = objectData(item.data)
+      const metadata = item.metadata || {}
+      record = {
+        ...(data as AgentTokenUsageRecord),
+        id: item.tool_call_id || readString(data.id) || item.id,
+        role: 'token_usage' as const,
+        run_id: readString(data.run_id) || metadata.run_id,
+        agent_kind: readString(data.agent_kind) || metadata.agent_kind,
+        created_at: readString(data.created_at) || metadata.created_at,
+      }
+      tokenUsageCache.set(item, record)
+    }
+    records.push(record)
+  }
+  return records
+}
+
+export function shareAgentExecutionTimings(
+  previous: Map<string, AgentExecutionTiming>,
+  next: Map<string, AgentExecutionTiming>,
+): Map<string, AgentExecutionTiming> {
+  let changed = previous.size !== next.size
+  for (const [runID, timing] of next) {
+    const prev = previous.get(runID)
+    if (prev && prev.startedAtMS === timing.startedAtMS && prev.finishedAtMS === timing.finishedAtMS && prev.durationMS === timing.durationMS && prev.status === timing.status) {
+      next.set(runID, prev)
+    } else {
+      changed = true
+    }
+  }
+  return changed ? next : previous
+}
 
 export function selectAgentExecutionTimings(views: AgentMessageView[]): Map<string, AgentExecutionTiming> {
   const timings = new Map<string, AgentExecutionTiming>()
@@ -185,8 +217,16 @@ export function isAgentSubAgentTimelineBridgeView(candidate: AgentMessageView, g
 }
 
 export function shareAgentMessageViews(previous: AgentMessageView[], next: AgentMessageView[]) {
+  if (!previous.length) return next
   const byKey = new Map(previous.map((v) => [agentViewStableKey(v), v]))
-  return next.map((v) => replaceEqualDeep(byKey.get(agentViewStableKey(v)), v))
+  let changed = previous.length !== next.length
+  const shared = next.map((v, index) => {
+    const prev = byKey.get(agentViewStableKey(v))
+    const resolved = prev === v ? prev : replaceEqualDeep(prev, v)
+    if (resolved !== previous[index]) changed = true
+    return resolved
+  })
+  return changed ? shared : previous
 }
 
 export function agentViewStableKey(view: AgentMessageView) {

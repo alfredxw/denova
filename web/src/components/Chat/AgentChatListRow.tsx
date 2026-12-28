@@ -293,6 +293,81 @@ export function buildAgentChatListItems({ views, isStreaming, activeRunId, isExe
   return items
 }
 
+function sameLegacySummaryMessage(a: ChatMessage, b: ChatMessage): boolean {
+  return a === b || (
+    a.id === b.id
+    && a.role === b.role
+    && a.content === b.content
+    && a.streaming === b.streaming
+    && ('status' in a ? a.status : undefined) === ('status' in b ? b.status : undefined)
+    && a.run_id === b.run_id
+    && a.subagent_status === b.subagent_status
+    && a.subagent_session_id === b.subagent_session_id
+    && a.agent_name === b.agent_name
+    && a.subagent_type === b.subagent_type
+    && ('ask' in a ? a.ask : undefined) === ('ask' in b ? b.ask : undefined)
+  )
+}
+
+function sameAgentChatListItem(a: AgentChatListItem, b: AgentChatListItem): boolean {
+  if (a === b) return true
+  if (a.kind !== b.kind || a.key !== b.key) return false
+  switch (a.kind) {
+    case 'empty':
+    case 'typing':
+      return true
+    case 'activity':
+      return b.kind === 'activity' && a.content === b.content && a.runId === b.runId
+    case 'clear':
+      return b.kind === 'clear' && a.createdAt === b.createdAt
+    case 'run-actions':
+      return b.kind === 'run-actions' && a.runId === b.runId
+    case 'attachment':
+      return b.kind === 'attachment' && a.runId === b.runId && a.content === b.content
+    case 'message':
+      return b.kind === 'message'
+        && a.view === b.view
+        && a.sourceIndex === b.sourceIndex
+        && a.processKey === b.processKey
+        && a.depth === b.depth
+        && a.ownerRunId === b.ownerRunId
+        && a.navigationAnchor === b.navigationAnchor
+    case 'legacy-message':
+      return b.kind === 'legacy-message'
+        && a.openView === b.openView
+        && a.sourceIndex === b.sourceIndex
+        && a.processKey === b.processKey
+        && a.depth === b.depth
+        && a.ownerRunId === b.ownerRunId
+        && a.navigationAnchor === b.navigationAnchor
+        && sameLegacySummaryMessage(a.message, b.message)
+    case 'process':
+      return b.kind === 'process'
+        && a.runId === b.runId
+        && a.running === b.running
+        && a.expanded === b.expanded
+        && a.showTiming === b.showTiming
+        && a.navigationAnchor === b.navigationAnchor
+        && a.views.length === b.views.length
+        && a.views.every((v, idx) => v === b.views[idx])
+  }
+}
+
+/** Preserves unchanged row object references across streaming updates so memo(AgentChatListRow) skips untouched rows. */
+export function shareAgentChatListItems(previous: AgentChatListItem[], next: AgentChatListItem[]): AgentChatListItem[] {
+  if (!previous.length) return next
+  const byKey = new Map<string, AgentChatListItem>()
+  for (const item of previous) byKey.set(item.key, item)
+  let changed = previous.length !== next.length
+  const shared = next.map((item, idx) => {
+    const prev = previous[idx]?.key === item.key ? previous[idx] : byKey.get(item.key)
+    const resolved = prev && sameAgentChatListItem(prev, item) ? prev : item
+    if (resolved !== previous[idx]) changed = true
+    return resolved
+  })
+  return changed ? shared : previous
+}
+
 const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assistantPresentation, highlightDialogue = false, messageStyle, subAgentPresentation = 'card', isStreaming, actionsRef, activeSubAgentSessionKey, generatingInteractiveImageTurnId, hasEditMessage, hasEditAssistantReply, hasCreateBranch, hasRegenerateMessage, hasSwitchMessageVersion, hasOpenSubAgentSession, hasInsertIllustration, hasReadAloud, hasGenerateInteractiveImage, hasApprovePlan, hasContinuePlan, hasExitPlanMode, hasResolveAsk, hasInteractiveCardLayoutChange }: {
   projectId?: string; view: AgentMessageView; assistantPresentation?: AssistantMessagePresentation; highlightDialogue?: boolean
   messageStyle?: CSSProperties; subAgentPresentation?: 'card' | 'content'; isStreaming: boolean
@@ -353,7 +428,7 @@ const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assis
   )
 })
 
-function AgentExecutionProcess({ views, running, expanded, onExpandedChange, timing }: {
+const AgentExecutionProcess = memo(function AgentExecutionProcess({ views, running, expanded, onExpandedChange, timing }: {
   views: AgentMessageView[]; running: boolean; expanded: boolean; onExpandedChange: (expanded: boolean) => void | Promise<void>; timing?: AgentExecutionTiming
 }) {
   const { t } = useTranslation()
@@ -403,7 +478,7 @@ function AgentExecutionProcess({ views, running, expanded, onExpandedChange, tim
       </Collapsible>
     </div>
   )
-}
+})
 
 const EMPTY_ACTIONS_REF: RefObject<AgentChatMessageActions> = { current: {} }
 

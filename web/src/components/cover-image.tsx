@@ -14,19 +14,41 @@ export function coverPosition(width: number, height: number, imageWidth: number,
   return `${position(width, imageWidth, focus.x)}% ${position(height, imageHeight, focus.y)}%`
 }
 
+const resizeListeners = new WeakMap<Element, () => void>()
+let sharedResizeObserver: ResizeObserver | null = null
+
+function observeElementResize(el: Element, callback: () => void): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {}
+  if (!sharedResizeObserver) {
+    sharedResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) resizeListeners.get(entry.target)?.()
+    })
+  }
+  resizeListeners.set(el, callback)
+  sharedResizeObserver.observe(el)
+  return () => {
+    if (resizeListeners.get(el) === callback) resizeListeners.delete(el)
+    sharedResizeObserver?.unobserve(el)
+  }
+}
+
 /** Responsive cover rendering with an optional focal point in source-image coordinates. */
-export function CoverImage({ focus, className, style, onLoad, ...props }: ComponentProps<'img'> & { focus?: ImageFocus }) {
+export function CoverImage({ focus, className, style, onLoad, decoding = 'async', ...props }: ComponentProps<'img'> & { focus?: ImageFocus }) {
   const ref = useRef<HTMLImageElement>(null)
+  const hasCustomFocus = Boolean(focus && (focus.x !== 0.5 || focus.y !== 0.5))
   const [position, setPosition] = useState('50% 50%')
   const measure = () => {
+    if (!hasCustomFocus) { setPosition((cur) => (cur === '50% 50%' ? cur : '50% 50%')); return }
     const image = ref.current
-    if (image) setPosition(coverPosition(image.clientWidth, image.clientHeight, image.naturalWidth, image.naturalHeight, focus))
+    if (image) {
+      const next = coverPosition(image.clientWidth, image.clientHeight, image.naturalWidth, image.naturalHeight, focus)
+      setPosition((cur) => (cur === next ? cur : next))
+    }
   }
   useLayoutEffect(() => {
     measure()
-    const observer = new ResizeObserver(measure)
-    if (ref.current) observer.observe(ref.current)
-    return () => observer.disconnect()
-  }, [focus?.x, focus?.y, props.src])
-  return <img {...props} ref={ref} className={cn('object-cover object-center', className)} style={{ ...style, objectPosition: position }} onLoad={event => { measure(); onLoad?.(event) }} />
+    if (!hasCustomFocus || !ref.current) return
+    return observeElementResize(ref.current, measure)
+  }, [hasCustomFocus, focus?.x, focus?.y, props.src])
+  return <img {...props} ref={ref} decoding={decoding} className={cn('object-cover object-center', className)} style={{ ...style, objectPosition: position }} onLoad={event => { measure(); onLoad?.(event) }} />
 }

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, BarChart3, RefreshCw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -137,6 +137,14 @@ export function StatisticsPage({ visible }: { visible: boolean }) {
     placeholderData: keepPreviousData,
   })
 
+  const lang = i18n.language
+  const formatters = useMemo(() => ({
+    number: new Intl.NumberFormat(lang),
+    compact: new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }),
+    percent: new Intl.NumberFormat(lang, { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 }),
+    seconds: new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }),
+  }), [lang])
+
   // Release ResizeObservers when this retained route is hidden.
   if (!visible) return null
 
@@ -153,11 +161,10 @@ export function StatisticsPage({ visible }: { visible: boolean }) {
     )
   }
 
-  const lang = i18n.language
-  const number = (v: number) => new Intl.NumberFormat(lang).format(v)
-  const compact = (v: number) => new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(v)
-  const percent = (v: number) => new Intl.NumberFormat(lang, { style: 'percent', minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(v)
-  const seconds = (ms: number | null) => (ms === null ? '—' : t('statistics.seconds', { value: new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }).format(ms / 1000) }))
+  const number = (v: number) => formatters.number.format(v)
+  const compact = (v: number) => formatters.compact.format(v)
+  const percent = (v: number) => formatters.percent.format(v)
+  const seconds = (ms: number | null) => (ms === null ? '—' : t('statistics.seconds', { value: formatters.seconds.format(ms / 1000) }))
 
   const renderWriting = (w: StatisticsReport['writing']) => {
     const words = w.projects.reduce((s, i) => s + i.words, 0)

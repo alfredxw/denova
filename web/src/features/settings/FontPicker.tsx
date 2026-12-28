@@ -1,5 +1,5 @@
 import { ChevronDown, Laptop, Loader2 } from 'lucide-react'
-import { useId, useState } from 'react'
+import { memo, useId, useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
@@ -30,11 +30,13 @@ async function queryLocalFontFamilies(): Promise<{ status: Exclude<LocalFontStat
   }
 }
 
-const FontItem = ({ value, label, fontFamily, checked, onSelect }: { value: string; label: string; fontFamily: string; checked: boolean; onSelect: () => void }) =>
-  <CommandItem value={value} data-checked={checked || undefined} onSelect={onSelect}><span className="truncate" style={{ fontFamily }}>{label}</span></CommandItem>
+const LOCAL_FONT_ITEM_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: '0 32px' }
+
+const FontItem = ({ value, label, fontFamily, checked, onSelect, style }: { value: string; label: string; fontFamily: string; checked: boolean; onSelect: () => void; style?: CSSProperties }) =>
+  <CommandItem value={value} data-checked={checked || undefined} style={style} onSelect={onSelect}><span className="truncate" style={{ fontFamily }}>{label}</span></CommandItem>
 
 /** Shared preset, local, and custom font picker for global settings and editor controls. */
-export function FontPicker({ id, value, inherited, allowInherit = false, fallback = 'apple-system', disabled = false, className, onValueChange }: {
+export const FontPicker = memo(function FontPicker({ id, value, inherited, allowInherit = false, fallback = 'apple-system', disabled = false, className, onValueChange }: {
   id?: string; value?: string; inherited?: string; allowInherit?: boolean; fallback?: string; disabled?: boolean; className?: string; onValueChange: (value: string) => void
 }) {
   const { t } = useTranslation(), generatedID = useId(), [open, setOpen] = useState(false), [search, setSearch] = useState('')
@@ -67,7 +69,7 @@ export function FontPicker({ id, value, inherited, allowInherit = false, fallbac
             </CommandGroup>
             {localStatus === 'ready' && localFamilies.length > 0 && (
               <CommandGroup heading={t('settings.font.localGroup')}>
-                {localFamilies.map(fam => { const fv = customFontValue(fam); return <FontItem key={fam} value={fam} label={fam} fontFamily={fontStackFor(fv, fallback)} checked={currentCustom?.toLocaleLowerCase() === fam.toLocaleLowerCase()} onSelect={() => { if (fv) select(fv) }} /> })}
+                {localFamilies.map(fam => { const fv = customFontValue(fam); return <FontItem key={fam} value={fam} label={fam} fontFamily={fontStackFor(fv, fallback)} style={LOCAL_FONT_ITEM_STYLE} checked={currentCustom?.toLocaleLowerCase() === fam.toLocaleLowerCase()} onSelect={() => { if (fv) select(fv) }} /> })}
               </CommandGroup>
             )}
             {customFamily && customVal && <CommandGroup heading={t('settings.font.customGroup')}><FontItem value={`${customFamily} custom`} label={customFamily} fontFamily={fontStackFor(customVal, fallback)} checked={currentCustom?.toLocaleLowerCase() === customFamily.toLocaleLowerCase()} onSelect={() => select(customVal)} /></CommandGroup>}
@@ -88,4 +90,4 @@ export function FontPicker({ id, value, inherited, allowInherit = false, fallbac
       </PopoverContent>
     </Popover>
   )
-}
+})

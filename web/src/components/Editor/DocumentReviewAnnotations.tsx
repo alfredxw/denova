@@ -290,13 +290,22 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
         if (ev) processPointerMove(ev)
       })
     }
-    const clearOutside = (e: PointerEvent) => { if (!(e.target instanceof Node) || !container.contains(e.target)) clear() }
     container.addEventListener('pointermove', onPointerMove, { passive: true }); container.addEventListener('pointerleave', clear); container.addEventListener('scroll', clear, { passive: true })
-    document.addEventListener('pointermove', clearOutside, true)
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(clear)
     ro?.observe(container)
-    return () => { cancelMove(); container.removeEventListener('pointermove', onPointerMove); container.removeEventListener('pointerleave', clear); container.removeEventListener('scroll', clear); document.removeEventListener('pointermove', clearOutside, true); ro?.disconnect() }
+    return () => { cancelMove(); container.removeEventListener('pointermove', onPointerMove); container.removeEventListener('pointerleave', clear); container.removeEventListener('scroll', clear); ro?.disconnect() }
   }, [active, containerRef, draft, editor, enableBlockComments, preparing])
+
+  // Attach global outside-pointer tracking only while the hover quick action is visible.
+  useEffect(() => {
+    if (!quickAction || !containerRef.current) return
+    const container = containerRef.current
+    const clearOutside = (e: PointerEvent) => {
+      if (!(e.target instanceof Node) || !container.contains(e.target)) setQuickAction(null)
+    }
+    document.addEventListener('pointermove', clearOutside, true)
+    return () => document.removeEventListener('pointermove', clearOutside, true)
+  }, [containerRef, quickAction])
 
   const submitDraft = async () => {
     if (!draft?.body.trim()) return

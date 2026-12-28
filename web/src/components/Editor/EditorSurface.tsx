@@ -97,7 +97,7 @@ export function EditorSurface({
       }}
     >
       {searchOpen && (
-        <div className="sticky top-0 z-20 ml-auto mb-3 flex w-[360px] flex-col gap-1 rounded-lg border border-[var(--nova-border)] bg-[var(--nova-menu-bg)] p-1 shadow-xl backdrop-blur">
+        <div className="sticky top-0 z-20 ml-auto mb-3 flex w-[360px] flex-col gap-1 rounded-lg border border-[var(--nova-border)] bg-[var(--nova-menu-bg)] p-1 shadow-xl">
           <div className="flex items-center gap-1">
             <Search className="ml-2 h-3.5 w-3.5 text-[var(--nova-text-muted)]" />
             <input

@@ -174,10 +174,12 @@ function TokenUsageCallCard({ row }: { row: TokenUsageRow }) {
   )
 }
 
+const timestampFormatter = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+
 function formatTimestamp(value?: string) {
   const ts = tsVal(value)
   if (!ts) return '-'
-  const parts = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(new Date(ts))
+  const parts = timestampFormatter.formatToParts(new Date(ts))
   const g = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || ''
   return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}:${g('second')}`
 }
