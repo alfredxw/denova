@@ -162,6 +162,7 @@ export function WritingDocumentEditor({
     },
   }) : null, [editor, readCurrentDraftText])
 
+  const [contentSyncNonce, setContentSyncNonce] = useState(0)
   const applyRichContent = useCallback((nextFile: string | null, nextContent: string, opts: { resetHistory: boolean; preserveSelection: boolean }) => {
     if (!editor || editor.isDestroyed) return
     const md = editor.markdown
@@ -180,8 +181,14 @@ export function WritingDocumentEditor({
     draftDocRef.current = editor.state.doc
     draftDirtyFromDocRef.current = false
     setNativeIndent(hasNativeIndent(nextContent))
-    setHasSelection(!editor.state.selection.empty)
-    if (searchStateRef.current.query) editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true))
+    const { from, to, empty } = editor.state.selection
+    setHasSelection(!empty && editor.state.doc.textBetween(from, to, '\n').trim().length > 0)
+    setContentSyncNonce((n) => n + 1)
+    if (searchStateRef.current.query) {
+      searchStateRef.current = { ...searchStateRef.current, matches: undefined }
+      editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, 'rescan').setMeta('addToHistory', false))
+      if (searchStateRef.current.matches) searchStateRef.current.onMatchesUpdated?.(searchStateRef.current.matches)
+    }
   }, [editor, projectId])
 
   const inlineEditEnabled = active && editorMode === 'document' && Boolean(projectId && fileName)
@@ -248,8 +255,10 @@ export function WritingDocumentEditor({
         setSelectedText('')
         return
       }
-      setHasSelection(true)
-      setSelectedText(to - from > 64 ? '' : editor.state.doc.textBetween(from, to, '\n'))
+      const text = editor.state.doc.textBetween(from, to, '\n')
+      const nonEmpty = text.trim().length > 0
+      setHasSelection(nonEmpty)
+      setSelectedText(nonEmpty && to - from <= 64 ? text : '')
     }
     syncSelection()
     editor.on('selectionUpdate', syncSelection)
@@ -347,6 +356,7 @@ export function WritingDocumentEditor({
       <EditorToolbar
         fileName={fileName} displayTitle={chapterSummary?.display_title} chapterPath={chapterSummary?.path}
         statsEditor={editorMode === 'document' && chapterSummary ? editor : undefined}
+        contentSyncNonce={contentSyncNonce}
         initialChapterWords={editorMode === 'document' && chapterSummary ? chapterSummary.words : undefined}
         saveStatus={saveStatus} onSave={handleSave} editorMode={editorMode} onEditorModeChange={handleEditorModeChange}
         sourceWordWrap={sourceWordWrap} onSourceWordWrapToggle={toggleSourceWordWrap} settingsOpen={settingsOpen}

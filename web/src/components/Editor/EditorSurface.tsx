@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ChevronDown, ChevronUp, MessageCirclePlus, Quote, Regex, Replace, Search, X } from 'lucide-react'
 import { EditorContent, type Editor } from '@tiptap/react'
 import { useTranslation } from 'react-i18next'
@@ -51,11 +51,19 @@ export function EditorSurface({
   const syncDecorations = useCallback((q: string, found: SearchMatch[], idx: number, select = true, regexFlag = useRegex) => {
     if (!editor) return
     const nextIdx = found.length === 0 ? 0 : clampIndex(idx, found.length)
-    searchStateRef.current = { query: q, index: nextIdx, useRegex: regexFlag, matches: found }
+    searchStateRef.current = { ...searchStateRef.current, query: q, index: nextIdx, useRegex: regexFlag, matches: found }
     setMatches(found); setIndex(nextIdx)
     editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true))
     if (select && found.length > 0) selectSearchMatch(editor, found[nextIdx])
   }, [editor, searchStateRef, useRegex])
+
+  useEffect(() => {
+    searchStateRef.current.onMatchesUpdated = (found) => {
+      setMatches(found)
+      setIndex((cur) => (found.length === 0 ? 0 : clampIndex(cur, found.length)))
+    }
+    return () => { searchStateRef.current.onMatchesUpdated = undefined }
+  }, [searchStateRef])
 
   const updateSearch = useCallback((q: string, idx = 0, regexFlag = useRegex) => {
     if (!editor) return
@@ -64,7 +72,7 @@ export function EditorSurface({
   }, [editor, syncDecorations, useRegex])
 
   const closeSearch = useCallback(() => {
-    if (editor) { searchStateRef.current = { query: '', index: 0, useRegex, matches: [] }; editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true)) }
+    if (editor) { searchStateRef.current = { ...searchStateRef.current, query: '', index: 0, useRegex, matches: [] }; editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true)) }
     onSearchOpenChange(false); setQuery(''); setIndex(0); setMatches([]); setReplaceOpen(false); setReplaceText('')
     editor?.commands.focus()
   }, [editor, onSearchOpenChange, searchStateRef, useRegex])
@@ -97,7 +105,7 @@ export function EditorSurface({
       }}
     >
       {searchOpen && (
-        <div className="sticky top-0 z-20 ml-auto mb-3 flex w-[360px] flex-col gap-1 rounded-lg border border-[var(--nova-border)] bg-[var(--nova-menu-bg)] p-1 shadow-xl">
+        <div className="sticky top-0 z-20 ml-auto mb-3 flex w-[360px] flex-col gap-1 rounded-lg border border-[var(--nova-border)] bg-[var(--nova-menu-bg)] p-1 shadow-xl backdrop-blur">
           <div className="flex items-center gap-1">
             <Search className="ml-2 h-3.5 w-3.5 text-[var(--nova-text-muted)]" />
             <input
@@ -164,27 +172,34 @@ export function SelectionToolbar({ editor, mode = 'quote', leadingAction, onActi
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    const update = () => {
-      const { from, to, head } = editor.state.selection
-      if (!editor.isFocused || from === to) { setCoords(null); return }
-      try {
-        const headCoords = editor.view.coordsAtPos(head)
-        const container = editor.view.dom.closest('.relative') as HTMLElement | null
-        if (!container) { setCoords(null); return }
-        const rect = container.getBoundingClientRect(), scrollTop = container.scrollTop
-        const w = toolbarRef.current?.offsetWidth ?? 100, h = toolbarRef.current?.offsetHeight ?? 32
-        let top = headCoords.bottom - rect.top + scrollTop + 4
-        const left = Math.max(4, Math.min(rect.width - w - 8, headCoords.left - rect.left))
-        if (top + h > scrollTop + rect.height) top = headCoords.top - rect.top + scrollTop - h - 4
-        setCoords({ top: Math.max(scrollTop, top), left })
-      } catch { setCoords(null) }
-    }
-    update()
-    const events = ['focus', 'blur', 'selectionUpdate', 'update'] as const
-    events.forEach((ev) => editor.on(ev, update))
-    return () => { events.forEach((ev) => editor.off(ev, update)) }
+  const computeCoords = useCallback(() => {
+    const { from, to, head } = editor.state.selection
+    if (!editor.isFocused || from === to) { setCoords(null); return }
+    try {
+      const headCoords = editor.view.coordsAtPos(head)
+      const container = editor.view.dom.closest('.relative') as HTMLElement | null
+      if (!container) { setCoords(null); return }
+      const rect = container.getBoundingClientRect(), scrollTop = container.scrollTop
+      const w = toolbarRef.current?.offsetWidth ?? 100, h = toolbarRef.current?.offsetHeight ?? 32
+      let top = headCoords.bottom - rect.top + scrollTop + 4
+      const left = Math.max(4, Math.min(rect.width - w - 8, headCoords.left - rect.left))
+      if (top + h > scrollTop + rect.height) top = headCoords.top - rect.top + scrollTop - h - 4
+      const next = { top: Math.max(scrollTop, top), left }
+      setCoords((cur) => (cur && cur.top === next.top && cur.left === next.left ? cur : next))
+    } catch { setCoords(null) }
   }, [editor])
+
+  useEffect(() => {
+    computeCoords()
+    const events = ['focus', 'blur', 'selectionUpdate', 'update'] as const
+    events.forEach((ev) => editor.on(ev, computeCoords))
+    return () => { events.forEach((ev) => editor.off(ev, computeCoords)) }
+  }, [computeCoords, editor])
+
+  // Re-clamp once the newly mounted toolbar measures its real width so right-edge selections never clip.
+  useLayoutEffect(() => {
+    if (coords && toolbarRef.current) computeCoords()
+  }, [Boolean(coords), computeCoords, leadingAction, onAction, secondaryAction])
 
   if (!coords || (!leadingAction && !onAction && !secondaryAction)) return null
   const btnCls = 'flex items-center gap-1 rounded px-1.5 py-0.5 text-xs hover:bg-[var(--nova-menu-item-hover-bg)]'

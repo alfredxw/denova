@@ -32,7 +32,7 @@ export interface ReadingTypographySettings {
 }
 export interface EditorToolbarProps {
   fileName: string; displayTitle?: string; chapterPath?: string; chapterWords?: number; currentLine?: number
-  statsEditor?: Editor | null; initialChapterWords?: number
+  statsEditor?: Editor | null; contentSyncNonce?: number; initialChapterWords?: number
   saveStatus: SaveStatus | null; onSave: () => void | Promise<void>; editorMode: WritingEditorMode
   onEditorModeChange: (mode: WritingEditorMode) => void; sourceWordWrap: boolean; onSourceWordWrapToggle: () => void
   settingsOpen: boolean; onSettingsOpenChange: (open: boolean) => void; settings: EditorSettings
@@ -109,9 +109,9 @@ export function EditorPersistenceNotices({ workspace, fileName, revision, extern
 }
 
 const EditorLiveStats = memo(function EditorLiveStats({
-  editor, initialWords, fallbackWords, fallbackLine, editorMode, isMobile,
+  editor, contentSyncNonce, initialWords, fallbackWords, fallbackLine, editorMode, isMobile,
 }: {
-  editor?: Editor | null; initialWords?: number; fallbackWords?: number; fallbackLine?: number; editorMode: WritingEditorMode; isMobile: boolean
+  editor?: Editor | null; contentSyncNonce?: number; initialWords?: number; fallbackWords?: number; fallbackLine?: number; editorMode: WritingEditorMode; isMobile: boolean
 }) {
   const { t } = useTranslation()
   const [stats, setStats] = useState(() => ({
@@ -126,12 +126,14 @@ const EditorLiveStats = memo(function EditorLiveStats({
       return
     }
     let wordTimer: number | null = null
+    let lastWordSyncAt = 0
     let lineFrame: number | null = null
     const readNow = (withWords: boolean) => {
       if (editor.isDestroyed) return
       const nextLine = getLineNumber(editor.state.doc, editor.state.selection.head)
       const nextFocused = editor.isFocused
       const nextWords = withWords ? editor.storage.characterCount.characters() : undefined
+      if (withWords) lastWordSyncAt = Date.now()
       setStats((cur) => {
         const words = nextWords ?? cur.words
         if (cur.words === words && cur.line === nextLine && cur.focused === nextFocused) return cur
@@ -139,8 +141,10 @@ const EditorLiveStats = memo(function EditorLiveStats({
       })
     }
     const scheduleWords = () => {
-      if (wordTimer !== null) window.clearTimeout(wordTimer)
-      wordTimer = window.setTimeout(() => { wordTimer = null; readNow(true) }, 220)
+      const elapsed = Date.now() - lastWordSyncAt
+      if (elapsed >= 80 && wordTimer === null) { readNow(true); return }
+      if (wordTimer !== null) return
+      wordTimer = window.setTimeout(() => { wordTimer = null; readNow(true) }, Math.max(16, 80 - elapsed))
     }
     const scheduleLine = () => {
       if (lineFrame !== null) return
@@ -162,7 +166,7 @@ const EditorLiveStats = memo(function EditorLiveStats({
       editor.off('focus', onFocus)
       editor.off('blur', onBlur)
     }
-  }, [editor, fallbackLine, fallbackWords, initialWords])
+  }, [contentSyncNonce, editor, fallbackLine, fallbackWords, initialWords])
 
   const words = editor ? stats.words : fallbackWords
   const line = editor ? (stats.focused ? stats.line : undefined) : fallbackLine
@@ -187,7 +191,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
   const isMobile = useIsMobile()
   const { t } = useTranslation()
   const {
-    fileName, displayTitle, chapterPath, chapterWords, currentLine, statsEditor, initialChapterWords, saveStatus, onSave, editorMode, onEditorModeChange,
+    fileName, displayTitle, chapterPath, chapterWords, currentLine, statsEditor, contentSyncNonce, initialChapterWords, saveStatus, onSave, editorMode, onEditorModeChange,
     sourceWordWrap, onSourceWordWrapToggle, settingsOpen, onSettingsOpenChange, settings, onSettingsChange, readingTypography,
     onOpenOutline, onGenerateIllustration, onRevealChapter, generateIllustrationDisabled,
   } = props
@@ -198,7 +202,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
     return (
       <div className="nova-mobile-editor-toolbar flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3">
         <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-          {showLiveStats && <EditorLiveStats editor={statsEditor} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile />}
+          {showLiveStats && <EditorLiveStats editor={statsEditor} contentSyncNonce={contentSyncNonce} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile />}
           <EditorSaveStatus status={saveStatus} onRetry={() => void onSave()} />
         </div>
         <div className="flex shrink-0 items-center">
@@ -238,7 +242,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
         {onOpenOutline && <TooltipIconButton label={t('planning.outlineNavigation')} onClick={onOpenOutline} size="icon-xs" showTooltip={false} tooltipSide="bottom" className={iconCls}><PanelLeft className="h-3.5 w-3.5" /></TooltipIconButton>}
         <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
         <span className="min-w-0 truncate font-medium text-[var(--nova-text)]">{displayTitle || fileName}</span>
-        {showLiveStats && <EditorLiveStats editor={statsEditor} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile={false} />}
+        {showLiveStats && <EditorLiveStats editor={statsEditor} contentSyncNonce={contentSyncNonce} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile={false} />}
       </div>
       <TooltipProvider>
         <div className="flex shrink-0 items-center gap-1">

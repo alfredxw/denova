@@ -6,7 +6,7 @@ import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { LORE_LENS_ATTR, LORE_LENS_CLASS, type LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
 import { findDialogueHighlightRanges } from '@/lib/dialogue-highlight'
 
-export interface SearchState { query: string; index: number; useRegex: boolean; matches?: SearchMatch[] }
+export interface SearchState { query: string; index: number; useRegex: boolean; matches?: SearchMatch[]; onMatchesUpdated?: (matches: SearchMatch[]) => void }
 export interface SearchMatch { from: number; to: number }
 
 interface IncrementalState { decorations: DecorationSet; complete: boolean; signature: string; dirtyRanges?: DocRange[] }
@@ -49,8 +49,10 @@ export function createSearchHighlightExtension(searchStateRef: { current: Search
             timer = setTimeout(() => {
               timer = null
               if (!searchStateRef.current.query.trim()) return
-              searchStateRef.current = { ...searchStateRef.current, matches: undefined }
-              view.dispatch(view.state.tr.setMeta(searchPluginKey, 'rescan').setMeta('addToHistory', false))
+              const nextMatches = findSearchMatchesInDoc(view.state.doc, searchStateRef.current.query, searchStateRef.current.useRegex)
+              searchStateRef.current = { ...searchStateRef.current, matches: nextMatches }
+              view.dispatch(view.state.tr.setMeta(searchPluginKey, true).setMeta('addToHistory', false))
+              searchStateRef.current.onMatchesUpdated?.(nextMatches)
             }, SEARCH_DOC_REBUILD_DEBOUNCE_MS)
           },
           destroy: () => {
@@ -296,6 +298,7 @@ function findSearchMatchesInDoc(doc: ProseMirrorNode, query: string, useRegex: b
 
 function createSearchDecorations(doc: ProseMirrorNode, state: SearchState, reuseMatches: boolean) {
   const matches = reuseMatches && state.matches !== undefined ? state.matches : findSearchMatchesInDoc(doc, state.query, state.useRegex)
+  if (!reuseMatches || state.matches === undefined) state.matches = matches
   if (!matches.length) return DecorationSet.empty
   const cur = clampIndex(state.index, matches.length)
   return DecorationSet.create(doc, matches.map((m, i) => Decoration.inline(m.from, m.to, { class: i === cur ? 'nova-search-match nova-search-current' : 'nova-search-match' })))

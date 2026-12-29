@@ -137,7 +137,8 @@ export function MarkdownContentEditor({
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
     const syncSelection = () => {
-      const next = !editor.state.selection.empty
+      const { from, to, empty } = editor.state.selection
+      const next = !empty && editor.state.doc.textBetween(from, to, '\n').trim().length > 0
       setHasSelection((cur) => (cur === next ? cur : next))
     }
     syncSelection()
