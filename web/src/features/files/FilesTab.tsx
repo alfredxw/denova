@@ -160,7 +160,10 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
             )}
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
               {mountedTextDoc && (
-                <div className={activeTextEditor && !editor.loading ? 'h-full min-h-0 min-w-0 flex-1' : 'hidden'}>
+                <div
+                  aria-hidden={!activeTextEditor || editor.loading || undefined}
+                  className={activeTextEditor ? (editor.loading ? 'pointer-events-none invisible h-full min-h-0 min-w-0 flex-1 opacity-0' : 'h-full min-h-0 min-w-0 flex-1') : 'hidden'}
+                >
                   <ProjectSourceEditor
                     key={`${projectId}:text`}
                     projectId={projectId}
@@ -174,7 +177,7 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
                   />
                 </div>
               )}
-              {editor.loading ? <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
+              {editor.loading ? <LoadingState label={t('files.editor.loading')} className={activeTextEditor && mountedTextDoc ? 'absolute inset-0 z-10 h-full min-h-0 bg-[var(--nova-bg)]' : 'h-full min-h-0'} />
                 : editor.error ? <EmptyState variant="page" icon={FileWarning} title={t('files.editor.loadFailed')} description={editor.error} action={{ label: t('common.retry'), onClick: () => void editor.reload() }} />
                 : markdownDoc && markdownPreview ? <ProjectMarkdownPreview projectId={projectId} path={markdownDoc.path} content={editor.draft} onOpenFile={(p) => void selectFile(p)} />
                 : editor.document && editor.document.kind !== 'text' ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} externalSyncVersion={editor.externalSyncVersion} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />

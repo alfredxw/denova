@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "@fontsource-variable/inter";
 @import "streamdown/styles.css";
 
 @source "../node_modules/streamdown/dist/*.js";
@@ -36,7 +37,7 @@
   --nova-reading-font-size: 18px;
   --nova-source-editor-font-size: 14px;
   --nova-terminal-font-size: 12px;
-  --nova-ui-font-family: "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
+  --nova-ui-font-family: "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", "Inter Variable", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
   --nova-reading-font-family: var(--nova-ui-font-family);
   --nova-source-editor-font-family: "SFMono-Regular", "Cascadia Code", Consolas, "Liberation Mono", monospace;
   --radius: 0.625rem;
@@ -352,7 +353,7 @@ html[data-nova-motion="off"] .shimmer { --shimmer-image: none; --shimmer-text-fi
 
 [data-nova-panel-motion-collapsed-content] {
   width: var(--nova-inline-panel-collapsed-size, 0px); min-width: var(--nova-inline-panel-collapsed-size, 0px);
-  opacity: 0; pointer-events: none; transform: translateX(-4px); visibility: hidden;
+  opacity: 0; pointer-events: none; transform: translateX(-4px); visibility: hidden; will-change: opacity, transform;
   transition: opacity var(--nova-panel-fade-duration) ease-out, transform var(--nova-panel-motion-duration) var(--nova-panel-motion-ease), visibility 0s linear var(--nova-panel-fade-duration);
 }
 [data-nova-panel-motion-collapsed-content][data-nova-panel-side="right"] { transform: translateX(4px); }
@@ -363,7 +364,7 @@ html[data-nova-motion="off"] .shimmer { --shimmer-image: none; --shimmer-text-fi
 [data-nova-panel-motion-collapsed-content][data-state="closed"][data-nova-panel-side="right"] { transform: translateX(0); }
 
 [data-nova-panel-motion-content] {
-  opacity: 1; transform: translateX(0); visibility: visible;
+  opacity: 1; transform: translateX(0); visibility: visible; will-change: opacity, transform;
   transition: opacity var(--nova-panel-fade-duration) ease-out, transform var(--nova-panel-motion-duration) var(--nova-panel-motion-ease), visibility 0s linear 0s;
 }
 [data-nova-panel-motion-content][data-state="closed"] {
@@ -391,7 +392,9 @@ html[data-nova-motion="off"] .shimmer { --shimmer-image: none; --shimmer-text-fi
 
 @keyframes nova-change-review-enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 .nova-change-review-layer { animation: nova-change-review-enter var(--nova-motion-normal) var(--nova-panel-motion-ease) both; }
-html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-review-layer { animation-duration: 1ms; }
+@keyframes nova-chat-row-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+.nova-chat-row-enter { animation: nova-chat-row-enter 180ms var(--nova-panel-motion-ease) both; }
+html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) :is(.nova-change-review-layer, .nova-chat-row-enter) { animation-duration: 1ms; }
 
 /* ============================================================================
    Preset Studio & Actor State Explorer
@@ -535,22 +538,25 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 .nova-agent-composer {
   container-type: inline-size; display: flex; flex-direction: column; gap: 0.375rem; overflow: hidden;
   border: 1px solid var(--nova-border); border-radius: 12px; padding: 0.5rem;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 96%, transparent), color-mix(in srgb, var(--nova-surface) 96%, transparent));
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 88%, transparent), color-mix(in srgb, var(--nova-surface) 78%, transparent)), color-mix(in srgb, var(--nova-surface-2) 88%, transparent);
   box-shadow: inset 0 1px 0 var(--nova-control-shadow), 0 14px 36px rgba(0, 0, 0, 0.2);
   transition: border-color var(--nova-motion-normal) var(--nova-ease), background-color var(--nova-motion-normal) var(--nova-ease), box-shadow var(--nova-motion-normal) var(--nova-ease);
 }
 .nova-agent-composer:focus-within {
   border-color: var(--nova-field-focus-border);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 84%, var(--nova-surface-3) 16%), color-mix(in srgb, var(--nova-surface) 84%, var(--nova-surface-3) 16%));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 76%, var(--nova-surface-3) 24%), color-mix(in srgb, var(--nova-surface) 72%, var(--nova-surface-3) 28%));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 0 0 1px rgba(163, 163, 163, 0.08), 0 18px 40px rgba(0, 0, 0, 0.24);
 }
 
-/* Elevated surfaces for floating game stage controls and composers without per-frame backdrop blur over scrolling lists. */
-:is(.nova-story-stage-controls, .nova-story-console-toggle, .nova-story-choice-panel) {
-  background: color-mix(in srgb, var(--nova-surface) 92%, transparent);
+/* Frosted surfaces shared by floating game stage controls and compact composers. */
+:is(.nova-story-stage-controls, .nova-story-console-toggle, .nova-story-choice-panel:not([aria-hidden="true"]), .nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
+  background: color-mix(in srgb, var(--nova-surface) 74%, transparent);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
 }
-:is(.nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
-  background: color-mix(in srgb, var(--nova-surface) 94%, transparent);
+.nova-story-choice-panel[aria-hidden="true"] {
+  background: color-mix(in srgb, var(--nova-surface) 74%, transparent);
+  pointer-events: none;
 }
 :is(.nova-story-choice-panel, .nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
   border-color: var(--nova-border-soft); padding: 8px;
@@ -584,11 +590,13 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 .nova-agent-composer-textarea { width: 100%; }
 .nova-agent-composer-textarea.nova-agent-token-input { position: relative; cursor: text; white-space: pre-wrap; }
 .nova-agent-composer-textarea.nova-agent-token-input[data-disabled="true"] { cursor: not-allowed; opacity: 0.5; }
-.nova-agent-token-input .ProseMirror { min-height: 100%; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; }
-.nova-agent-token-input .ProseMirror p { margin: 0; }
-.nova-agent-token-input[data-empty="true"]::before { content: attr(data-placeholder); pointer-events: none; position: absolute; left: 0.25rem; top: 0.5625rem; color: var(--nova-text-faint); }
-.nova-composer-token { color: var(--nova-accent-blue); font-weight: 700; }
-.nova-composer-token.ProseMirror-selectednode { border-radius: 4px; background: color-mix(in srgb, var(--nova-accent-blue) 18%, transparent); outline: none; }
+.nova-composer-token-mirror, .nova-agent-composer-textarea.nova-agent-token-input { overflow-wrap: break-word; }
+/* Keep font-weight identical to the underlying textarea so cursor alignment stays pixel-accurate. */
+.nova-composer-token {
+  border-radius: 4px; color: var(--nova-accent-blue);
+  background: color-mix(in srgb, var(--nova-accent-blue) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--nova-accent-blue) 22%, transparent);
+}
 
 .nova-agent-composer-toolbar { display: grid; width: 100%; min-height: 2.5rem; min-width: 0; grid-template-areas: "start body end"; grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content); align-items: center; gap: 0.5rem; }
 .nova-agent-composer-toolbar-start, .nova-agent-composer-toolbar-end { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 0.5rem; }
@@ -666,7 +674,7 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
   outline: none; min-height: 100%; max-width: 760px; margin: 0 auto; padding-bottom: 40vh;
   color: var(--nova-editor-color, #d7dbe2); font-family: var(--nova-reading-font-family);
   font-size: var(--nova-editor-font-size, var(--nova-reading-font-size, 18px));
-  letter-spacing: 0; line-height: var(--nova-editor-line-height, 1.9);
+  letter-spacing: 0; line-height: var(--nova-editor-line-height, 1.9); text-rendering: optimizeLegibility;
   & p { margin: 0; line-height: var(--nova-editor-line-height, 1.9); text-indent: var(--nova-editor-first-line-indent, 2em); }
   & .nova-hard-break::after { content: ''; display: inline-block; width: var(--nova-editor-first-line-indent, 2em); }
   & h1 { font-size: 1.45em; font-weight: 700; margin: 0 0 0.65em; line-height: 1.3; }
@@ -706,7 +714,7 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 .nova-markdown-editor[data-content-mode="source"] .tiptap pre[data-nova-raw-markdown] code { background: transparent; padding: 0; color: inherit; font: inherit; }
 
 .chat-agent-message {
-  font-family: var(--nova-reading-font-family); font-size: var(--nova-reading-font-size); line-height: 1.72;
+  font-family: var(--nova-reading-font-family); font-size: var(--nova-reading-font-size); line-height: 1.72; text-rendering: optimizeLegibility;
   & :is(.leading-6, .leading-7, .leading-relaxed) { line-height: 1.72; }
   & p { margin: 0.45em 0; }
   & > :first-child { margin-top: 0; }
@@ -782,7 +790,15 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
   --story-state-tabs-bg: light-dark(var(--nova-surface-2), oklch(0.2 0 0));
   background: var(--story-state-canvas); font-family: var(--nova-ui-font-family);
 }
-.story-state-ledger__navigation { position: sticky; top: 0; z-index: 5; border-radius: inherit; background: var(--story-state-canvas); box-shadow: 0 1px 0 var(--nova-border-soft); }
+.story-state-ledger__navigation {
+  position: sticky; top: 0; z-index: 5; border-radius: inherit;
+  background: var(--story-state-canvas); box-shadow: 0 1px 0 var(--nova-border-soft);
+  transition: background-color var(--nova-motion-fast) var(--nova-ease), box-shadow var(--nova-motion-fast) var(--nova-ease);
+}
+.story-state-ledger[data-state-panel-mode='collapsed'] .story-state-ledger__navigation { box-shadow: none; }
+.story-state-ledger__navigation[data-stuck="true"] {
+  box-shadow: 0 1px 0 var(--nova-border-soft), 0 6px 16px light-dark(rgba(0, 0, 0, 0.08), rgba(0, 0, 0, 0.24));
+}
 .story-state-ledger > [data-presentation='details'] { display: grid; flex: 1; min-height: 0; grid-template-rows: auto minmax(0, 1fr); }
 .story-state-ledger > [data-presentation='details'] > .story-state-ledger__navigation { position: static; padding-top: 6px; }
 .story-state-ledger > [data-presentation='details'] > .story-state-ledger__body { min-height: 0; overflow-y: auto; }
@@ -875,10 +891,41 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
     background: linear-gradient(180deg, color-mix(in srgb, var(--nova-text) 4%, transparent), transparent 3rem), color-mix(in srgb, var(--nova-surface) 50%, transparent);
     box-shadow: inset 0 1px 0 color-mix(in srgb, var(--nova-text) 5%, transparent), 0 4px 14px rgba(0, 0, 0, 0.1);
   }
-  & .story-state-ledger__navigation { background: color-mix(in srgb, var(--nova-surface) 86%, transparent); }
+  & .story-state-ledger__navigation {
+    background: transparent;
+    box-shadow: 0 1px 0 color-mix(in srgb, var(--nova-text) 10%, transparent);
+    isolation: isolate;
+  }
+  & .story-state-ledger__navigation::before {
+    content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+    background: color-mix(in srgb, var(--nova-surface) 76%, transparent);
+    opacity: 0; visibility: hidden;
+    transition: opacity var(--nova-motion-fast) var(--nova-ease), visibility 0s linear var(--nova-motion-fast);
+  }
+  & .story-state-ledger[data-state-panel-mode='collapsed'] .story-state-ledger__navigation { box-shadow: none; }
+  /* Fade in frosted backing smoothly while sticky over scrolled fields without idle blur at rest. */
+  & .story-state-ledger__navigation[data-stuck="true"] {
+    box-shadow: 0 1px 0 color-mix(in srgb, var(--nova-text) 14%, transparent), 0 8px 20px light-dark(rgba(0, 0, 0, 0.08), rgba(0, 0, 0, 0.28));
+  }
+  & .story-state-ledger__navigation[data-stuck="true"]::before {
+    opacity: 1; visibility: visible;
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    transition: opacity var(--nova-motion-fast) var(--nova-ease), visibility 0s linear 0s;
+  }
+  & .story-state-ledger__tabs-list [data-slot="tabs-trigger"][data-state="active"] {
+    border-color: color-mix(in srgb, var(--nova-text) 14%, transparent);
+    background: light-dark(color-mix(in srgb, var(--nova-surface) 68%, transparent), color-mix(in srgb, var(--nova-text) 8%, transparent));
+    box-shadow: none;
+  }
+  & .story-state-ledger__navigation .story-state-ledger__action { background: color-mix(in srgb, var(--nova-text) 6%, transparent); }
+  & .story-state-ledger__navigation .story-state-ledger__action:hover { background: color-mix(in srgb, var(--nova-text) 12%, transparent); }
   & .nova-tool-surface { --nova-hover: color-mix(in srgb, var(--nova-surface-3) 25%, transparent); }
   & .nova-tool-surface .nova-tool-surface { background: transparent; box-shadow: none; }
-  & .story-state-ledger__section[data-decorated] { border-color: color-mix(in srgb, var(--nova-text) 9%, transparent); background: color-mix(in srgb, var(--nova-text) 3%, transparent); }
+  & :is(.story-state-ledger__section[data-decorated], .story-state-ledger__archive-item) { border-color: color-mix(in srgb, var(--nova-text) 9%, transparent); background: color-mix(in srgb, var(--nova-text) 3%, transparent); }
+  & :is(.story-state-ledger__traits, .story-state-ledger__archive) { border-color: color-mix(in srgb, var(--nova-text) 10%, transparent); }
+  & .story-state-ledger__mode-toggle { border-color: color-mix(in srgb, var(--nova-text) 16%, transparent); }
+  & .story-state-ledger__mode-toggle:hover { border-color: color-mix(in srgb, var(--nova-text) 32%, transparent); }
 }
 
 .nova-story-stage-content[data-text-outline] .nova-story-reading-column .chat-agent-message > .nova-streamdown :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, a) {
@@ -901,7 +948,7 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 /* Consolidated reduced-motion overrides */
 @media (prefers-reduced-motion: reduce) {
   html:not([data-nova-motion="full"]) { --nova-panel-motion-duration: 1ms; --nova-panel-fade-duration: 1ms; }
-  html:not([data-nova-motion="full"]) :is(.nova-resource-directory-content, .nova-reasoning-content, .nova-change-summary-files, .nova-tool-content, .nova-change-review-layer) { animation-duration: 1ms !important; }
+  html:not([data-nova-motion="full"]) :is(.nova-resource-directory-content, .nova-reasoning-content, .nova-change-summary-files, .nova-tool-content, .nova-change-review-layer, .nova-chat-row-enter) { animation-duration: 1ms !important; }
   .actor-state-navigation, .actor-state-navigation-backdrop { transition: none; }
   .story-state-ledger *, .story-state-ledger *::before, .story-state-ledger *::after,
   .director-console *, .director-console *::before, .director-console *::after {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { DEFAULT_THEMES, parseDiffFromFile } from '@pierre/diffs'
 import { CodeView, type CodeViewHandle, type CodeViewItem, type DiffLineAnnotation, type FileDiffMetadata, type SelectedLineRange } from '@pierre/diffs/react'
 import { createFileTreeIconResolver, getBuiltInSpriteSheet, type FileTreeRowDecoration } from '@pierre/trees'
@@ -70,7 +70,7 @@ export function CodeDiffSurface<Annotation>({ files, navigatorFiles, navigation,
   const parseCacheRef = useRef(new Map<string, ParsedCacheEntry>())
   const versionCacheRef = useRef(new Map<string, { signature: string; version: number }>())
 
-  useEffect(() => { ensureDiffIconSpriteMounted() }, [])
+  useLayoutEffect(() => { ensureDiffIconSpriteMounted() }, [])
 
   const singleFileMode = useMemo(() => {
     if (singleFile) return true

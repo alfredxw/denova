@@ -37,6 +37,7 @@ export function CoverImage({ focus, className, style, onLoad, decoding = 'async'
   const ref = useRef<HTMLImageElement>(null)
   const hasCustomFocus = Boolean(focus && (focus.x !== 0.5 || focus.y !== 0.5))
   const [position, setPosition] = useState('50% 50%')
+  const [loadedSrc, setLoadedSrc] = useState<string | undefined>(undefined)
   const measure = () => {
     if (!hasCustomFocus) { setPosition((cur) => (cur === '50% 50%' ? cur : '50% 50%')); return }
     const image = ref.current
@@ -46,9 +47,30 @@ export function CoverImage({ focus, className, style, onLoad, decoding = 'async'
     }
   }
   useLayoutEffect(() => {
+    const image = ref.current
+    if (image && image.complete && image.naturalWidth > 0 && props.src) setLoadedSrc(props.src)
     measure()
-    if (!hasCustomFocus || !ref.current) return
-    return observeElementResize(ref.current, measure)
+    if (!hasCustomFocus || !image) return
+    return observeElementResize(image, measure)
   }, [hasCustomFocus, focus?.x, focus?.y, props.src])
-  return <img {...props} ref={ref} decoding={decoding} className={cn('object-cover object-center', className)} style={{ ...style, objectPosition: position }} onLoad={event => { measure(); onLoad?.(event) }} />
+  const revealed = !props.src || loadedSrc === props.src || decoding === 'sync'
+  return (
+    <img
+      {...props}
+      ref={ref}
+      decoding={decoding}
+      className={cn(
+        'object-cover object-center',
+        decoding !== 'sync' && 'transition-opacity duration-150 motion-reduce:transition-none',
+        !revealed && 'opacity-0',
+        className,
+      )}
+      style={{ ...style, objectPosition: position }}
+      onLoad={event => {
+        if (props.src) setLoadedSrc(props.src)
+        measure()
+        onLoad?.(event)
+      }}
+    />
+  )
 }

@@ -142,7 +142,7 @@ export function AgentChatView(props: AgentChatViewProps) {
     onRelinkProject: (project) => void chooseProjectDirectory(project), onArchiveProject: (project) => setModal({ kind: 'archiveProject', project }),
   }
 
-  const tabHost = { wb, composerSettings, tellers, imagePresets, autoSaveEnabled, autoSaveDelayMs, renderPage, renderReview, refreshSignals, docReviewNav, toolNavByProject, openProjectFile, openToolTarget, openDocReviewFeedback, handleWorkspaceChanged, handleConversationStateChange }
+  const tabHost = { wb, loadingLabel: t('router.loading'), composerSettings, tellers, imagePresets, autoSaveEnabled, autoSaveDelayMs, renderPage, renderReview, refreshSignals, docReviewNav, toolNavByProject, openProjectFile, openToolTarget, openDocReviewFeedback, handleWorkspaceChanged, handleConversationStateChange }
 
   const renderProjectLayers = (group: AgentChatGroupId, mobileControls: AgentChatPaneControls) => (
     <div className="relative h-full min-h-0">
@@ -274,7 +274,7 @@ function AgentChatWorkspaceSurface({ sidebarProps, secondaryPane, children }: {
 function TabContent({ tab, project, state, group, active, mobileControls, host }: {
   tab: AgentChatTab; project: AgentChatProject; state: AgentChatProjectTabState; group: AgentChatGroupId; active: boolean; mobileControls: AgentChatPaneControls
   host: {
-    wb: ReturnType<typeof useAgentChatWorkbench>; composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
+    wb: ReturnType<typeof useAgentChatWorkbench>; loadingLabel: string; composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
     autoSaveEnabled: boolean; autoSaveDelayMs: number; renderPage: AgentChatViewProps['renderPage']; renderReview: AgentChatViewProps['renderReview']
     refreshSignals: { editor: ReadonlyMap<string, number>; tree: ReadonlyMap<string, number>; page: ReadonlyMap<string, number> }
     docReviewNav: AgentChatDocumentReviewNavigation | null; toolNavByProject: Record<string, ToolNavigationIntent>
@@ -341,13 +341,13 @@ function TabContent({ tab, project, state, group, active, mobileControls, host }
       return <SubscribedAgentSubAgentTab parentKey={tabKey(project.id, tab.parentTabId)} projectId={tab.projectId} sessionKey={tab.sessionKey} />
     case 'terminal':
       return (
-        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">…</div>}>
+        <Suspense fallback={<LoadingState label={host.loadingLabel} variant="panel" className="h-full min-h-0" />}>
           <TerminalTabView tab={tab} active={active} onSessionEstablished={(id, s) => wb.bindTerminalSession(project.id, id, s)} onTitleChange={(id, title) => wb.updateTerminalTitle(project.id, id, title)} onStatusChange={wb.handleTerminalStatusChange} />
         </Suspense>
       )
     case 'files':
       return (
-        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">…</div>}>
+        <Suspense fallback={<LoadingState label={host.loadingLabel} variant="panel" className="h-full min-h-0" />}>
           <FilesTab projectId={tab.projectId} workspace={tab.workspace} selectedPath={tab.selectedPath ?? null} autoSaveEnabled={host.autoSaveEnabled} autoSaveDelayMs={host.autoSaveDelayMs}
             editorRefreshSignal={host.refreshSignals.editor.get(project.id) ?? 0} treeRefreshSignal={host.refreshSignals.tree.get(project.id) ?? 0}
             onSelectedPathChange={(path) => wb.patchProjectTabs(tab.projectId, (t) => (t.id === tab.id && t.kind === 'files' ? { ...t, selectedPath: path || undefined } : t))}
@@ -380,7 +380,7 @@ function ProjectDevelopmentToolsGate(props: { projectId: string; visible: boolea
   const { source } = useProjectDevelopment(props.projectId, props.visible)
   if (!source) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" className="h-9 shrink-0 border-b border-[var(--nova-border)] bg-[var(--nova-surface)]" />}>
       <ProjectDevelopmentTools {...props} />
     </Suspense>
   )

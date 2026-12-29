@@ -153,7 +153,16 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
     </>
   )
 
-  const referencePaneContent = referencePaneOpen && onOpenReferenceTarget && props.onNavigateReferenceHistory && props.onSwapReferenceWithPrimary && props.onCloseReferencePane ? (
+  // Retain the reference pane content across the 180ms collapse animation so closing slides smoothly instead of blanking immediately.
+  const [renderReferencePane, setRenderReferencePane] = useState(referencePaneOpen)
+  if (referencePaneOpen && !renderReferencePane) setRenderReferencePane(true)
+  useEffect(() => {
+    if (referencePaneOpen) return
+    const timer = window.setTimeout(() => setRenderReferencePane(false), 220)
+    return () => window.clearTimeout(timer)
+  }, [referencePaneOpen])
+
+  const referencePaneContent = renderReferencePane && onOpenReferenceTarget && props.onNavigateReferenceHistory && props.onSwapReferenceWithPrimary && props.onCloseReferencePane ? (
     <WritingReferencePane
       projectId={projectId} state={referencePaneState} selectedFile={props.selectedFile} tabs={tabs} summary={summary} loreItems={loreItems}
       fileDocument={validReferenceDocument} fileLoadStatus={referenceFileLoadStatus} onOpenTarget={onOpenReferenceTarget}

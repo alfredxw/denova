@@ -6,7 +6,7 @@ import type { TFunction } from 'i18next'
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { motion } from 'motion/react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
   BarChart3, BookOpen, Bot, Check, ChevronDown, Clock3, Database, EyeOff, FolderOpen, Gamepad2,
   GripVertical, History, LibraryBig, Loader2, Package, PanelLeft, PenLine, Route, Search, Settings,
@@ -154,7 +154,7 @@ export function WorkbenchShell({
                 <Button variant="secondary" className="w-full" onClick={() => { closeMobilePanes(); setCommandOpen(true) }} aria-label={t('command.openButton')}><Search />{t('command.openButton')}</Button>
                 <MessageCenterButton showLabel className="!min-h-11 !w-full justify-center" unreadCount={messageUnread} onUnreadCountChange={setActivityMessageUnreadCount} onOpenAutomation={openAutomationNotification} />
               </div>
-              {notice && <WorkbenchNoticePill expanded notice={notice} starSecondaryText="description" onOpenUpdate={() => { closeMobilePanes(); openUpdateNotice() }} onDismiss={onDismissNotice} />}
+              <AnimatePresence>{notice && <WorkbenchNoticePill key={`${notice.kind}:${notice.kind === 'update' ? notice.latestVersion : 'star'}`} expanded notice={notice} starSecondaryText="description" onOpenUpdate={() => { closeMobilePanes(); openUpdateNotice() }} onDismiss={onDismissNotice} />}</AnimatePresence>
             </div>
           )}
           main={writingContentVisible ? <MobileWritingWorkspace editor={mainContentSlot} agent={rightPanelContent} /> : mainContentSlot}
@@ -208,7 +208,7 @@ export function WorkbenchShell({
                         </SortableContext>
                       </SidebarMenu></SidebarGroup></SidebarContent>
                       <SidebarFooter className="gap-1 p-2">
-                        {notice && <WorkbenchNoticePill expanded={expanded} notice={notice} onOpenUpdate={openUpdateNotice} onDismiss={onDismissNotice} />}
+                        <AnimatePresence>{notice && <WorkbenchNoticePill key={`${notice.kind}:${notice.kind === 'update' ? notice.latestVersion : 'star'}`} expanded={expanded} notice={notice} onOpenUpdate={openUpdateNotice} onDismiss={onDismissNotice} />}</AnimatePresence>
                         <SidebarMenu className="gap-0.5">
                           <SidebarMenuItem><MessageCenterButton className={cn('nova-activity-message-button', compactDesktopNav ? 'h-12! w-full! min-w-0!' : !expanded && 'h-9! w-8! min-w-8!')} showLabel={expanded || compactDesktopNav} unreadCount={messageUnread} onUnreadCountChange={setActivityMessageUnreadCount} onOpenAutomation={openAutomationNotification} /></SidebarMenuItem>
                           <SidebarMenuItem><ActivityButton label={t('workbench.activity.settings')} onClick={onToggleSettings} active={settingsOpen} data-onboarding-anchor="activity-settings"><Settings data-icon="inline-start" /></ActivityButton></SidebarMenuItem>

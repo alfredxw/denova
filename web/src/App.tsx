@@ -76,11 +76,19 @@ import { isLoreItemsPath } from '@/lib/workspace-path'
 import { isSharedWorkspaceMode, useWorkspaceStore, workspaceModeRequiresBook, type RightPanel, type WorkspaceMode } from '@/stores/workspace-store'
 
 const StableWritingAgentWorkspace = memo(WritingAgentWorkspace)
+const loadCommandPalette = () => import('@/features/command-palette/WorkbenchCommandPalette').then((m) => ({ default: m.WorkbenchCommandPalette }))
 const BookExportDialog = lazy(() => import('@/components/Home/BookExportDialog').then((m) => ({ default: m.BookExportDialog })))
 const BookStructureDialog = lazy(() => import('@/components/Home/BookStructureDialog').then((m) => ({ default: m.BookStructureDialog })))
 const ChapterRenumberDialog = lazy(() => import('@/components/workbench/outline/ChapterRenumberDialog').then((m) => ({ default: m.ChapterRenumberDialog })))
 const CharacterCardImportModal = lazy(() => import('@/components/workbench/CharacterCardImportDialog').then((m) => ({ default: m.CharacterCardImportModal })))
-const WorkbenchCommandPalette = lazy(() => import('@/features/command-palette/WorkbenchCommandPalette').then((m) => ({ default: m.WorkbenchCommandPalette })))
+const WorkbenchCommandPalette = lazy(loadCommandPalette)
+
+/** Keeps a lazy dialog mounted after first open so Radix close animations and focus restoration run cleanly. */
+function useOpenedLatch(active: boolean) {
+  const [opened, setOpened] = useState(active)
+  if (active && !opened) setOpened(true)
+  return opened
+}
 const CONTENT_MODE_STORAGE_KEY = 'nova:content-mode'
 const AUTO_SAVE_DELAY_FALLBACK_MS = 1500
 const EMPTY_LORE_ITEMS: LoreItem[] = []
@@ -825,6 +833,23 @@ function App() {
     </main>
   )
 
+  const exportDialogMounted = useOpenedLatch(Boolean(exportBookTarget))
+  const structureDialogMounted = useOpenedLatch(Boolean(structureBook))
+  const renumberDialogMounted = useOpenedLatch(Boolean(renumberBook))
+  const commandPaletteMounted = useOpenedLatch(commandOpen)
+  const characterCardMounted = useOpenedLatch(characterCardDialogOpen)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const preload = () => { void loadCommandPalette().catch(() => {}) }
+    if ('requestIdleCallback' in window && typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(preload, { timeout: 3000 })
+      return () => window.cancelIdleCallback(id)
+    }
+    const id = window.setTimeout(preload, 1200)
+    return () => window.clearTimeout(id)
+  }, [])
+
   return (
     <NovaMotionProvider intensity={motionIntensity}>
       <AgentTraceDisplayProvider value={agentTraceDisplay}>
@@ -844,10 +869,10 @@ function App() {
                 onCloseSettings={closeSettings} onQuickSwitchBook={quickSwitchBook} onDismissNotice={dismissNotice}
               />
               {agentPortalHost ? createPortal(writingAgentPanel, agentPortalHost, 'workbench-agent-panel') : null}
-              {exportBookTarget && <Suspense fallback={null}><BookExportDialog book={exportBookTarget} onClose={() => setExportBookTarget(null)} onBeforeExport={flushBeforeWorkspaceSwitch} /></Suspense>}
-              {structureBook && <Suspense fallback={null}><BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={async () => { await refreshBooks(); await handleWorkspaceSwitch(workspace) }} /></Suspense>}
-              {renumberBook && <Suspense fallback={null}><ChapterRenumberDialog projectId={renumberBook.project_id ?? null} bookName={renumberBook.name} structure={summary?.structure} onClose={() => setRenumberBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onRunMutation={runWithDeferredFileEvents} onApplied={handleRenumberApplied} /></Suspense>}
-              {commandOpen && (
+              {exportDialogMounted && <Suspense fallback={null}><BookExportDialog book={exportBookTarget} onClose={() => setExportBookTarget(null)} onBeforeExport={flushBeforeWorkspaceSwitch} /></Suspense>}
+              {structureDialogMounted && <Suspense fallback={null}><BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={async () => { await refreshBooks(); await handleWorkspaceSwitch(workspace) }} /></Suspense>}
+              {renumberDialogMounted && <Suspense fallback={null}><ChapterRenumberDialog projectId={renumberBook?.project_id ?? null} bookName={renumberBook?.name} structure={summary?.structure} onClose={() => setRenumberBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onRunMutation={runWithDeferredFileEvents} onApplied={handleRenumberApplied} /></Suspense>}
+              {commandPaletteMounted && (
                 <Suspense fallback={null}>
                   <WorkbenchCommandPalette
                     open={commandOpen} onOpenChange={setCommandOpen} mode={mode} settingsOpen={settingsOpen}
@@ -869,7 +894,7 @@ function App() {
             </PluginWorkspaceProvider>
           </ToolNavigationProvider>
         </TrajectoryNavigationProvider>
-        {characterCardDialogOpen && <Suspense fallback={null}><CharacterCardImportModal open={characterCardDialogOpen} onOpenChange={setCharacterCardDialogOpen} workspace={workspace} projectId={projectId} currentBookName={currentBookName} novaDir={novaDir} onImported={handleCharacterCardImported} /></Suspense>}
+        {characterCardMounted && <Suspense fallback={null}><CharacterCardImportModal open={characterCardDialogOpen} onOpenChange={setCharacterCardDialogOpen} workspace={workspace} projectId={projectId} currentBookName={currentBookName} novaDir={novaDir} onImported={handleCharacterCardImported} /></Suspense>}
         <SoftwareUpdateMonitor onCheckResult={applyUpdateCheckResult} />
         <OnboardingGuide workspaceReady={workspaceLoaded && booksLoaded && analyticsReady} mode={mode} rightPanel={rightPanel} settingsOpen={settingsOpen} workspace={workspace} booksCount={books.length} currentBookName={currentBookName} conversationKey={writingConversationKey} onNavigate={handleOnboardingNavigate} />
       </AgentTraceDisplayProvider>

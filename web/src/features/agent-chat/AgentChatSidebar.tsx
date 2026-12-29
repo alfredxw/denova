@@ -157,9 +157,11 @@ function SidebarProjectItem({ project, deferContent, activeProjectId, manualSort
   const { t } = useTranslation()
   const active = project.id === activeProjectId
   const [expanded, setExpanded] = useState(active)
+  const [renderContent, setRenderContent] = useState(active)
   const [visibleLimit, setVisibleLimit] = useState(5)
   const rowTogglePending = useRef(false)
   useLayoutEffect(() => { if (active && !rowTogglePending.current) setExpanded(true); rowTogglePending.current = false }, [active, activeProjectId])
+  useLayoutEffect(() => { if (expanded) setRenderContent(true) }, [expanded])
   useEffect(() => { if (!expanded) setVisibleLimit(5) }, [expanded])
 
   const sortable = useSortable({ id: sortableId(project.id), data: { kind: 'project', projectID: project.id }, disabled: !manualSorting })
@@ -225,11 +227,12 @@ function SidebarProjectItem({ project, deferContent, activeProjectId, manualSort
 
           {hasExpandable ? (
             <div data-slot="agent-chat-project-content" data-state={expanded ? 'open' : 'closed'} aria-hidden={!expanded} inert={!expanded}
+              onTransitionEnd={(e) => { if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && !expanded) setRenderContent(false) }}
               className={cn('grid transition-[grid-template-rows,opacity] duration-[var(--nova-motion-fast)] ease-[var(--nova-panel-motion-ease)]', expanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0')}>
               <div className="min-h-0 overflow-hidden">
                 <div className="ml-3 mt-1 border-l border-[var(--nova-border-soft)] pl-1.5">
                   {project.error ? <p className="px-2 py-2 text-[11px] text-[var(--nova-danger)]">{project.error}</p> : null}
-                  {expanded && (visibleSessions.length > 0 || supplemental.length > 0) ? (
+                  {(expanded || renderContent) && (visibleSessions.length > 0 || supplemental.length > 0) ? (
                     <div className="py-1">
                       {visibleSessions.map((session) => {
                         const a = activityBySession.get(session.id)

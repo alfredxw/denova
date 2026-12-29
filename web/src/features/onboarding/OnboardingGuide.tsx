@@ -128,9 +128,9 @@ export function OnboardingGuide({ mode, rightPanel, settingsOpen, workspace, wor
   const skip = () => persist({ skipped: true }, false), isLastTour = tourIndex >= TOUR_STEPS.length - 1
   return (
     <>
-      {anchorRect && <div aria-hidden="true" className="pointer-events-none fixed z-50 rounded-[calc(var(--nova-radius)+4px)] border border-[var(--nova-accent)] bg-[var(--nova-accent)]/10 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)]" style={{ top: anchorRect.top - 6, left: anchorRect.left - 6, width: anchorRect.width + 12, height: anchorRect.height + 12 }} />}
+      {anchorRect && <div aria-hidden="true" className="pointer-events-none fixed z-50 rounded-[calc(var(--nova-radius)+4px)] border border-[var(--nova-accent)] bg-[var(--nova-accent)]/10 shadow-[0_0_0_9999px_rgba(0,0,0,0.18)] transition-[top,left,width,height] duration-200 ease-out motion-reduce:transition-none" style={{ top: anchorRect.top - 6, left: anchorRect.left - 6, width: anchorRect.width + 12, height: anchorRect.height + 12 }} />}
       <section role="dialog" aria-live="polite" aria-label={t('onboarding.title')} style={anchoredCardStyle(anchorRect)}
-        className={`fixed z-50 w-[min(360px,calc(100vw-1.5rem))] rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface)] p-3 text-xs text-[var(--nova-text)] shadow-[var(--nova-shadow)] ${anchorRect ? '' : 'bottom-3 left-1/2 -translate-x-1/2'}`}>
+        className={`fixed z-50 w-[min(360px,calc(100vw-1.5rem))] rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface)]/95 p-3 text-xs text-[var(--nova-text)] shadow-[var(--nova-shadow)] backdrop-blur-xl transition-[top,left] duration-200 ease-out motion-reduce:transition-none ${anchorRect ? '' : 'bottom-3 left-1/2 -translate-x-1/2'}`}>
         <div className="mb-2 flex items-start gap-2">
           <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]"><Compass className="h-3.5 w-3.5" /></span>
           <div className="min-w-0 flex-1">

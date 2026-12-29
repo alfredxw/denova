@@ -222,7 +222,7 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
             <div className="space-y-3 pb-2">
               {filteredGroups.map((group) => (
                 <div key={group.date}>
-                  <div className="sticky top-0 z-10 bg-background px-1 py-1 text-[10px] font-medium text-muted-foreground">{group.date}</div>
+                  <div className="sticky top-0 z-10 bg-background/95 px-1 py-1 text-[10px] font-medium text-muted-foreground backdrop-blur">{group.date}</div>
                   <div className="space-y-0.5">
                     {group.versions.map((v) => {
                       const selected = selectedKey === v.id

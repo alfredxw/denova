@@ -30,7 +30,7 @@ async function queryLocalFontFamilies(): Promise<{ status: Exclude<LocalFontStat
   }
 }
 
-const LOCAL_FONT_ITEM_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: '0 32px' }
+const LOCAL_FONT_ITEM_STYLE: CSSProperties = { contentVisibility: 'auto', containIntrinsicSize: 'auto 32px' }
 
 const FontItem = ({ value, label, fontFamily, checked, onSelect, style }: { value: string; label: string; fontFamily: string; checked: boolean; onSelect: () => void; style?: CSSProperties }) =>
   <CommandItem value={value} data-checked={checked || undefined} style={style} onSelect={onSelect}><span className="truncate" style={{ fontFamily }}>{label}</span></CommandItem>

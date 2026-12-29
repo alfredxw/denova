@@ -151,11 +151,9 @@ export function LoreWorkspaceTab({
                   {isIndex && <div ref={setIndexActions} className="contents" />}
                   {onOpenLibrary && <Button type="button" variant="ghost" size="icon-sm" aria-label={t('loreWorkspace.openLibrary')} onClick={onOpenLibrary}><LibraryBig /></Button>}
                 </>}>
-                {isOverview && (
-                  <div className="h-full min-h-0">
-                    <LoreLibrary projectId={projectId} items={lore.items} filteredItems={filteredItems} filters={filters} onFiltersChange={setFilters} query={searchQuery} onQueryChange={setSearchQuery} onSelect={handleSelectLibraryItem} onCreate={handleCreateLibraryItem} onChanged={handleLibraryChanged} onReload={reloadActive} onGenerate={generateBatch} onOrganizeTypes={handleOrganizeTypes} organizingDisabled={false} />
-                  </div>
-                )}
+                <div className={isOverview ? 'h-full min-h-0' : 'hidden'}>
+                  <LoreLibrary projectId={projectId} items={lore.items} filteredItems={filteredItems} filters={filters} onFiltersChange={setFilters} query={searchQuery} onQueryChange={setSearchQuery} onSelect={handleSelectLibraryItem} onCreate={handleCreateLibraryItem} onChanged={handleLibraryChanged} onReload={reloadActive} onGenerate={generateBatch} onOrganizeTypes={handleOrganizeTypes} organizingDisabled={false} />
+                </div>
                 {isIndex && <LoreIndexDocument projectId={projectId} items={lore.items} headerActionsTarget={indexActions} onSelect={id => void selectDestination(id)} onChanged={() => void reloadActive()} onFlushHandlerChange={setIndexFlush} />}
               </FeaturePageShell>
               <LoreClassificationDialog open={classificationOpen} projectId={projectId} onOpenChange={setClassificationOpen} onApplied={() => { void reloadActive(); notifyLoreUpdated({ projectId }) }} />

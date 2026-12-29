@@ -9,6 +9,7 @@ import { RemoteAccessLogin } from '@/components/RemoteAccessLogin'
 import { Button } from '@/components/ui/button'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
+import { Skeleton } from '@/components/ui/skeleton'
 import { APIError } from '@/lib/api-client/client'
 import { abortRemoteAccessProbe, createConnectionLink, logoutRemoteAccess, remoteAccessQuery } from './api'
 
@@ -116,7 +117,7 @@ export function RemoteAccessConnections() {
           </Field>
           {link && (
             <Field>
-              <Suspense fallback={<div className="h-60 w-60 self-center rounded-md bg-muted" />}>
+              <Suspense fallback={<Skeleton className="h-60 w-60 self-center rounded-md" />}>
                 <QRCodeSVG value={link} size={240} marginSize={4} level="M" title={t('remoteAccess.qrCode')} role="img" className="h-auto w-full max-w-60 self-center rounded-md" />
               </Suspense>
               <FieldDescription className="text-center">{t('remoteAccess.qrHint')}</FieldDescription>

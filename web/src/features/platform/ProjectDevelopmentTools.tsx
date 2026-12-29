@@ -6,6 +6,7 @@ import { MoreHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
+import { LoadingState } from '@/components/common/LoadingState'
 import { EditorPersistenceNotices } from '@/components/Editor/EditorSettingsPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
@@ -289,7 +290,7 @@ function BuildTerminal({ projectId, directory, command, onClose, onOutput }: {
         <DialogHeader><DialogTitle>{t('platform.build')}</DialogTitle><DialogDescription>{t('platform.buildDescription')}</DialogDescription></DialogHeader>
         <pre className="overflow-auto whitespace-pre-wrap break-words text-xs">{recipe?.display || `${directory}\n${command.command} ${(command.args ?? []).join(' ')}`}</pre>
         <Button disabled={!ready || !recipe} onClick={() => { if (recipe) input.current?.send(recipe.input) }}>{t('platform.runBuild')}</Button>
-        <div className="min-h-0 flex-1"><Suspense fallback={null}><TerminalTabView tab={tab} active onSessionEstablished={establish} onTitleChange={() => {}} onStatusChange={() => {}} /></Suspense></div>
+        <div className="min-h-0 flex-1"><Suspense fallback={<LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />}><TerminalTabView tab={tab} active onSessionEstablished={establish} onTitleChange={() => {}} onStatusChange={() => {}} /></Suspense></div>
       </DialogContent>
     </Dialog>
   )
