@@ -71,7 +71,7 @@ export const DirectorConsole = memo(function DirectorConsole({
 
   return (
     <aside className="director-console flex h-full min-h-0 flex-col border-l border-[var(--nova-border)] bg-[var(--director-canvas)] text-[var(--nova-text)]">
-      <header className="shrink-0 border-b border-[var(--nova-border)] bg-[var(--director-canvas)] px-4 py-3.5 lg:pr-12">
+      <header className="shrink-0 border-b border-[var(--nova-border)] bg-[color-mix(in_srgb,var(--director-canvas)_92%,transparent)] px-4 py-3.5 backdrop-blur-xl lg:pr-12">
         <div className="flex min-w-0 items-center gap-3">
           <div data-testid="director-panel-icon" className="relative flex size-9 shrink-0 items-center justify-center rounded-[11px] border border-[var(--nova-border)] bg-[var(--director-panel)] text-[var(--director-brass)]" aria-label={t('directorPanel.consoleTitle')}>
             <Clapperboard className="size-4" />

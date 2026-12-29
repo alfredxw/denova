@@ -1,5 +1,5 @@
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
-import { animate, motion, useMotionValue, useReducedMotionConfig } from 'motion/react'
+import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement, type ReactNode, type RefObject } from 'react'
+import { motion, useReducedMotionConfig } from 'motion/react'
 import { AlignLeft, AlertCircle, Archive, ArrowUpRight, BookUser, Check, ChevronDown, ChevronUp, CircleCheck, Gauge, Globe2, LayoutDashboard, Loader2, Package, SlidersHorizontal, Sparkle, Sparkles, Tag } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useToolNavigation } from '@/components/Chat/tool-navigation'
@@ -304,6 +304,7 @@ export const StoryStateLedger = memo(function StoryStateLedger({ snapshot, anima
   const [layoutState, setLayoutState] = useState<{ storyId: string; layouts: StoryStateLayouts }>(() => ({ storyId: data.storyId, layouts: readStoryStateLayouts(data.storyId) }))
   const [layoutEditorOpen, setLayoutEditorOpen] = useState(false)
   const turnKey = `${snapshot?.story_id || ''}:${snapshot?.branch_id || ''}:${snapshot?.current_turn?.id || ''}`
+  const floorRef = useRef<HTMLDivElement>(null)
   const [panelMode, setPanelMode] = useState<StoryStatePanelMode>(isMobile ? 'collapsed' : PANEL_MODE_BY_PREF[displayPreference])
   const layouts = layoutState.storyId === data.storyId ? layoutState.layouts : {}
   const selectedLedger = data.selectedTab === WORLD_STATE_TAB ? data.worldLedger : data.actorLedgers.find((l) => l.id === data.selectedTab)
@@ -329,11 +330,12 @@ export const StoryStateLedger = memo(function StoryStateLedger({ snapshot, anima
         <motion.section
           initial={animateEntrance && !motionDisabled ? { opacity: 0, y: reducedMotion ? 0 : 12 } : false}
           animate={{ opacity: 1, y: 0 }} transition={{ duration: motionDisabled ? 0 : reducedMotion ? 0.18 : 0.32, ease: 'easeOut' }}
-          aria-label={t('storyStage.state.current')} data-state-panel-mode={panelMode}
+          aria-label={t('storyStage.state.current')} data-state-panel-mode={panelMode} data-nova-after-content-sticky-root
           className="story-state-ledger mt-3 overflow-clip rounded-xl border border-[var(--nova-border)] bg-[var(--story-state-canvas)]"
         >
           <StateEntityPanels
             data={data} layouts={layouts} actorLore={actorLore} panelMode={panelMode} onPanelModeChange={setPanelMode}
+            floorRef={floorRef} turnKey={turnKey}
             header={
               <header data-nova-chat-after-content-reveal className="flex h-10 min-w-0 items-center gap-2 px-2.5">
                 {isMobile ? (
@@ -377,6 +379,7 @@ export const StoryStateLedger = memo(function StoryStateLedger({ snapshot, anima
           )}
         </motion.section>
       </Collapsible>
+      <div ref={floorRef} aria-hidden="true" className="pointer-events-none shrink-0" />
     </ActorReferenceProvider>
   )
 })
@@ -431,45 +434,128 @@ function useStoryStateLedgerData(snapshot: Snapshot | null) {
   return { model, actorLedgers, worldLedger, allActors, actorTabs, hasWorldFacts, storyId: snapshot?.story_id || '', selectedTab, setSelectedTab }
 }
 
-function StateEntityPanels({ data, layouts, panelMode, onPanelModeChange, actorLore, presentation = 'stage', header }: {
+function findScrollContainer(el: HTMLElement): HTMLElement | null {
+  let cur = el.parentElement
+  while (cur) {
+    const overflowY = getComputedStyle(cur).overflowY
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return cur
+    cur = cur.parentElement
+  }
+  return null
+}
+
+function measureNaturalScrollContentHeight(scroller: HTMLElement, floorEl: HTMLElement, currentFloorPx: number): number {
+  const anchorEl = scroller.querySelector<HTMLElement>('[data-nova-chat-bottom-spacer]') ?? floorEl
+  const bottomInScroller = anchorEl.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top + scroller.scrollTop
+  return Math.max(0, bottomInScroller - currentFloorPx)
+}
+
+function StateEntityPanels({ data, layouts, panelMode, onPanelModeChange, actorLore, presentation = 'stage', header, floorRef, turnKey }: {
   data: ReturnType<typeof useStoryStateLedgerData>; layouts: StoryStateLayouts; panelMode: StoryStatePanelMode
   onPanelModeChange: (mode: StoryStatePanelMode) => void; actorLore?: ActorLoreContext; presentation?: 'stage' | 'details'; header?: ReactNode
+  floorRef?: RefObject<HTMLDivElement | null>; turnKey?: string
 }) {
   const { t } = useTranslation()
   const reducedMotion = useReducedMotionConfig()
-  const tabsRef = useRef<HTMLDivElement>(null), navRef = useRef<HTMLDivElement>(null), bodyRef = useRef<HTMLDivElement>(null)
-  const viewportRef = useRef<HTMLDivElement>(null), contentRef = useRef<HTMLDivElement>(null)
-  const height = useMotionValue<number | 'auto'>('auto')
+  const tabsRef = useRef<HTMLDivElement>(null), sentinelRef = useRef<HTMLDivElement>(null), navRef = useRef<HTMLDivElement>(null), bodyRef = useRef<HTMLDivElement>(null)
+  const pendingTabAnchorRef = useRef<{ scroller: HTMLElement; targetScrollTop: number } | null>(null)
+  const floorPxRef = useRef(0)
+  const floorCleanupRef = useRef<(() => void) | null>(null)
+  const [navStuck, setNavStuck] = useState(false)
+
+  useEffect(() => {
+    if (presentation !== 'stage' || panelMode === 'collapsed' || typeof IntersectionObserver === 'undefined') {
+      setNavStuck(false)
+      return
+    }
+    const sentinel = sentinelRef.current
+    if (!sentinel) return
+    const root = findScrollContainer(sentinel)
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry) return
+        const stuck = Boolean(
+          entry.rootBounds
+            && entry.rootBounds.height > 0
+            && !entry.isIntersecting
+            && entry.boundingClientRect.top < entry.rootBounds.top,
+        )
+        setNavStuck(stuck)
+      },
+      { root, threshold: 0 },
+    )
+    observer.observe(sentinel)
+    return () => observer.disconnect()
+  }, [presentation, panelMode])
 
   useLayoutEffect(() => {
+    const reset = () => {
+      floorCleanupRef.current?.()
+      floorCleanupRef.current = null
+      floorPxRef.current = 0
+      if (floorRef?.current) floorRef.current.style.height = ''
+    }
+    reset()
+    return reset
+  }, [panelMode, turnKey, floorRef])
+
+  // Preserve the reading position across tab switches of differing heights
+  // without animated layout thrash or browser scroll-clamp jolts.
+  useLayoutEffect(() => {
     if (presentation === 'details') { if (bodyRef.current) bodyRef.current.scrollTop = 0; return }
-    if (height.get() === 'auto' || !contentRef.current) return
-    const controls = animate(height, contentRef.current.getBoundingClientRect().height, { type: 'tween', duration: reducedMotion ? 0 : 0.16, ease: novaEase })
-    let cancelled = false, resetFrame = 0
-    void controls.then(() => {
-      if (cancelled) return
-      height.set('auto')
-      resetFrame = requestAnimationFrame(() => {
-        if (tabsRef.current && navRef.current && tabsRef.current.getBoundingClientRect().top < navRef.current.getBoundingClientRect().top - 1) {
-          tabsRef.current.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
-        }
-      })
-    })
-    return () => { cancelled = true; controls.stop(); cancelAnimationFrame(resetFrame) }
-  }, [data.selectedTab, presentation, reducedMotion, height])
+    const pending = pendingTabAnchorRef.current
+    pendingTabAnchorRef.current = null
+    const floorEl = floorRef?.current
+    if (!pending || !floorEl) return
+    const { scroller, targetScrollTop } = pending
+    const naturalHeight = measureNaturalScrollContentHeight(scroller, floorEl, floorPxRef.current)
+    const shortfall = targetScrollTop + scroller.clientHeight - naturalHeight
+    const neededFloor = targetScrollTop <= 0 || shortfall < 1 ? 0 : Math.ceil(shortfall)
+
+    floorCleanupRef.current?.()
+    floorCleanupRef.current = null
+    floorPxRef.current = neededFloor
+    floorEl.style.height = neededFloor > 0 ? `${neededFloor}px` : ''
+    scroller.scrollTop = targetScrollTop
+
+    if (neededFloor <= 0) return
+    const trimFloorOnScroll = () => {
+      if (floorPxRef.current <= 0) return
+      const currentNatural = measureNaturalScrollContentHeight(scroller, floorEl, floorPxRef.current)
+      const nextShortfall = scroller.scrollTop + scroller.clientHeight - currentNatural
+      const nextNeeded = scroller.scrollTop <= 0 || nextShortfall < 1 ? 0 : Math.ceil(nextShortfall)
+      if (nextNeeded >= floorPxRef.current) return
+      floorPxRef.current = nextNeeded
+      floorEl.style.height = nextNeeded > 0 ? `${nextNeeded}px` : ''
+      if (nextNeeded <= 0) {
+        scroller.removeEventListener('scroll', trimFloorOnScroll)
+        floorCleanupRef.current = null
+      }
+    }
+    scroller.addEventListener('scroll', trimFloorOnScroll, { passive: true })
+    floorCleanupRef.current = () => scroller.removeEventListener('scroll', trimFloorOnScroll)
+  }, [data.selectedTab, presentation, floorRef])
 
   const viewMode = panelMode === 'expanded' ? 'expanded' : 'preview'
   return (
     <Tabs ref={tabsRef} value={data.selectedTab} onValueChange={(tab) => {
       if (tab === data.selectedTab) return
-      if (presentation === 'stage' && viewportRef.current) height.set(viewportRef.current.getBoundingClientRect().height)
+      if (presentation === 'stage' && tabsRef.current) {
+        const scroller = findScrollContainer(tabsRef.current)
+        if (scroller) {
+          const delta = tabsRef.current.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+          const targetScrollTop = delta < -1 ? Math.max(0, scroller.scrollTop + delta) : scroller.scrollTop
+          pendingTabAnchorRef.current = { scroller, targetScrollTop }
+        }
+      }
       data.setSelectedTab(tab)
-    }} data-presentation={presentation} className="@container/state gap-0">
-      <div ref={navRef} className="story-state-ledger__navigation">
+    }} data-presentation={presentation} className="@container/state relative gap-0">
+      {presentation === 'stage' ? <div ref={sentinelRef} aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-px" /> : null}
+      <div ref={navRef} className="story-state-ledger__navigation" data-stuck={navStuck || undefined}>
         {header}
         {panelMode !== 'collapsed' && (data.actorTabs.length > 1 || data.hasWorldFacts) && (
           <div className="story-state-ledger__tabs-scroll overflow-x-auto overflow-y-hidden px-2.5 pb-1.5">
-            <TabsList aria-label={t('storyStage.state.tabs')} className="story-state-ledger__tabs-list w-max max-w-none justify-start">
+            <TabsList aria-label={t('storyStage.state.tabs')} data-nova-after-content-anchor="position" className="story-state-ledger__tabs-list w-max max-w-none justify-start">
               {data.actorTabs.map((actor) => <TabsTrigger key={actor.id} value={actor.id} className="min-w-20 max-w-40 flex-none"><span className="truncate">{actor.name}</span></TabsTrigger>)}
               {data.hasWorldFacts && <TabsTrigger value={WORLD_STATE_TAB} className="min-w-20 flex-none"><Globe2 data-icon="inline-start" /><span>{t('storyStage.state.world')}</span></TabsTrigger>}
             </TabsList>
@@ -478,26 +564,26 @@ function StateEntityPanels({ data, layouts, panelMode, onPanelModeChange, actorL
       </div>
       <CollapsibleContent ref={bodyRef} forceMount className="story-state-ledger__body">
         <StateReveal open={panelMode !== 'collapsed'}>
-          <motion.div ref={viewportRef} style={{ height, overflow: 'hidden' }}>
-            <div ref={contentRef}>
-              {panelMode !== 'collapsed' && data.actorLedgers.map((ledger) => (
+          <div>
+            {data.actorLedgers.map((ledger) => (
+              ledger.id === data.selectedTab ? (
                 <TabsContent key={ledger.id} value={ledger.id} className="mt-0">
-                  <motion.div className="grid min-w-0 items-start @min-[44rem]/state:has-[>aside]:grid-cols-[minmax(0,0.8fr)_minmax(0,2fr)] [&>div]:min-w-0" initial={false} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
+                  <motion.div className="grid min-w-0 items-start @min-[44rem]/state:has-[>aside]:grid-cols-[minmax(0,0.8fr)_minmax(0,2fr)] [&>div]:min-w-0" initial={reducedMotion ? false : { opacity: 0.55, y: 2 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
                     {actorLore && presentation === 'details' && <ActorLorePreview actorId={ledger.id} name={ledger.name} context={actorLore} />}
                     <LedgerBody ledger={ledger} layout={layouts[ledger.templateId]} panelMode={viewMode} emptyLabel={t('storyStage.state.actorEmpty')} cover={actorLore && presentation === 'stage' ? <ActorLorePreview actorId={ledger.id} name={ledger.name} context={actorLore} variant="cover" /> : undefined} onPanelModeChange={onPanelModeChange} />
                   </motion.div>
                 </TabsContent>
-              ))}
-              {panelMode !== 'collapsed' && data.hasWorldFacts && (
-                <TabsContent value={WORLD_STATE_TAB} className="mt-0">
-                  <motion.div initial={false} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
-                    <LedgerBody ledger={data.worldLedger} layout={layouts[data.worldLedger.templateId]} panelMode={viewMode} emptyLabel={t('storyStage.state.worldEmpty')} onPanelModeChange={onPanelModeChange} />
-                  </motion.div>
-                </TabsContent>
-              )}
-            </div>
-          </motion.div>
-          {panelMode !== 'collapsed' && <ActorArchiveList entries={data.model.archivedActors} />}
+              ) : null
+            ))}
+            {data.hasWorldFacts && data.selectedTab === WORLD_STATE_TAB && (
+              <TabsContent value={WORLD_STATE_TAB} className="mt-0">
+                <motion.div initial={reducedMotion ? false : { opacity: 0.55, y: 2 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reducedMotion ? 0 : 0.14, ease: novaEase }}>
+                  <LedgerBody ledger={data.worldLedger} layout={layouts[data.worldLedger.templateId]} panelMode={viewMode} emptyLabel={t('storyStage.state.worldEmpty')} onPanelModeChange={onPanelModeChange} />
+                </motion.div>
+              </TabsContent>
+            )}
+          </div>
+          <ActorArchiveList entries={data.model.archivedActors} />
         </StateReveal>
       </CollapsibleContent>
     </Tabs>
@@ -528,7 +614,7 @@ function LedgerBody({ ledger, layout, panelMode, emptyLabel, onPanelModeChange, 
   return (
     <div>
       {ledger.traits.length > 0 && (
-        <div className="flex min-w-0 flex-wrap gap-1 border-b border-[var(--nova-border-soft)] px-2.5 py-1.5">
+        <div className="story-state-ledger__traits flex min-w-0 flex-wrap gap-1 border-b border-[var(--nova-border-soft)] px-2.5 py-1.5">
           {ledger.traits.map((tr) => <Badge key={`${tr.pool_id}:${tr.trait_id}`} variant="secondary" className="max-w-32 truncate">{tr.name}</Badge>)}
         </div>
       )}
@@ -552,9 +638,20 @@ function LedgerBody({ ledger, layout, panelMode, emptyLabel, onPanelModeChange, 
 
 function StateReveal({ open, children, className }: { open: boolean; children: ReactNode; className?: string }) {
   const reducedMotion = useReducedMotionConfig()
+  const [rendered, setRendered] = useState(open)
+  if (open && !rendered) setRendered(true)
   return (
-    <motion.div initial={false} animate={{ gridTemplateRows: open ? '1fr' : '0fr', opacity: open ? 1 : 0 }} transition={{ type: 'tween', duration: reducedMotion ? 0 : 0.16, ease: novaEase }} aria-hidden={!open} inert={!open} className={className} style={{ display: 'grid' }}>
-      <div className="min-h-0 overflow-hidden">{children}</div>
+    <motion.div
+      initial={false}
+      animate={{ gridTemplateRows: open ? '1fr' : '0fr', opacity: open ? 1 : 0 }}
+      transition={{ type: 'tween', duration: reducedMotion ? 0 : 0.16, ease: novaEase }}
+      onAnimationComplete={() => { if (!open) setRendered(false) }}
+      aria-hidden={!open}
+      inert={!open}
+      className={className}
+      style={{ display: 'grid' }}
+    >
+      <div className="min-h-0 overflow-hidden">{rendered ? children : null}</div>
     </motion.div>
   )
 }
@@ -620,7 +717,7 @@ function ActorArchiveList({ entries }: { entries: ActorArchiveEntry[] }) {
   if (!entries.length) return null
   const title = t('storyStage.state.archive.title', { count: entries.length })
   return (
-    <Collapsible className="group/archive min-w-0 border-t border-[var(--nova-border-soft)]">
+    <Collapsible className="story-state-ledger__archive group/archive min-w-0 border-t border-[var(--nova-border-soft)]">
       <CollapsibleTrigger asChild>
         <button type="button" aria-label={title} className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-[var(--nova-text-muted)] transition-colors hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]">
           <Archive aria-hidden="true" className="size-3.5 shrink-0" />
@@ -632,7 +729,7 @@ function ActorArchiveList({ entries }: { entries: ActorArchiveEntry[] }) {
       <CollapsibleContent>
         <div className="grid grid-cols-1 gap-2 px-3 pb-3">
           {entries.map((e) => (
-            <article key={e.actorId} aria-label={e.name} className="min-w-0 rounded-[10px] border border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 py-2.5">
+            <article key={e.actorId} aria-label={e.name} className="story-state-ledger__archive-item min-w-0 rounded-[10px] border border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 py-2.5">
               <div className="flex min-w-0 items-baseline justify-between gap-2"><h4 className="min-w-0 truncate text-xs font-medium text-[var(--nova-text)]">{e.name}</h4><code className="shrink-0 text-[9px] text-[var(--nova-text-faint)]">{e.actorId}</code></div>
               {e.reason && <p className="mt-1 text-[10px] leading-4 text-[var(--nova-text-muted)]">{e.reason}</p>}
               {e.sourceTurnId && <p className="mt-1 truncate text-[9px] text-[var(--nova-text-faint)]">{t('storyStage.state.archive.source')}: <code>{e.sourceTurnId}</code></p>}

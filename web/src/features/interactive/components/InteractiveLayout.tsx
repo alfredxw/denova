@@ -278,7 +278,13 @@ export function InteractiveLayout({
                   />
                 </motion.div>
               )}
-              <div hidden={showingTimeline} className={showingTimeline ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
+              <motion.div
+                hidden={showingTimeline}
+                initial={false}
+                animate={{ opacity: showingTimeline ? 0 : 1 }}
+                transition={{ duration: 0.18, ease: novaEase }}
+                className={showingTimeline ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+              >
                 <StoryWorkspace
                   rightPanelVisible={rightPanelVisible} onToggleRightPanel={onToggleRightPanel}
                   mobileConsoleOpen={mobileSnapshotOpen} onMobileConsoleOpenChange={setMobileSnapshotOpen}
@@ -317,7 +323,7 @@ export function InteractiveLayout({
                     />
                   )}
                 />
-              </div>
+              </motion.div>
             </div>
           </div>
         </div>

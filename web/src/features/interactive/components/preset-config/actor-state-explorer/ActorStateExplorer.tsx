@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
-import { ChevronDown, ChevronRight, Copy, Database, FileSpreadsheet, Hash, Layers, PanelLeft, Plus, Sparkle, Trash2, User, Users, X, type LucideIcon } from 'lucide-react'
+import { ChevronRight, Copy, Database, FileSpreadsheet, Hash, Layers, PanelLeft, Plus, Sparkle, Trash2, User, Users, X, type LucideIcon } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
@@ -327,7 +327,7 @@ function StateTreeNode({ node, selectedId, expandedIds, indentLevel, onSelect, o
         <div className={cn('group flex min-h-8 w-full min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-[8px] pr-1.5 transition-colors duration-150 focus-within:bg-[var(--nova-hover)]', isGroup ? 'hover:bg-[var(--nova-hover)]' : isSelected ? 'bg-[var(--nova-active)] text-[var(--nova-text)] shadow-[inset_0_0_0_1px_var(--nova-border)]' : 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]')} style={{ paddingLeft: 2 }}>
           {(isGroup || hasChildren) && (
             <button type="button" className="flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--nova-text-faint)] transition-colors hover:bg-[var(--nova-surface)] hover:text-[var(--nova-text)] focus-visible:text-[var(--nova-text)]" onClick={(e) => { e.stopPropagation(); onToggleExpanded(node.id) }} aria-label={t(expanded ? 'settingPanel.actorState.explorer.collapse' : 'settingPanel.actorState.explorer.expand')} aria-expanded={expanded} aria-controls={childrenId}>
-              {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              <ChevronRight className={cn('h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none', expanded && 'rotate-90')} />
             </button>
           )}
           {isGroup ? <span className="min-w-0 flex-1 truncate py-1 text-[11px] font-semibold text-[var(--nova-text-faint)]">{node.label}</span> : (

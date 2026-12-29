@@ -44,11 +44,13 @@ export const StoryStageArtwork = memo(function StoryStageArtwork({ projectId, tu
   )
 })
 
+type LoadedStageImage = { src: string; name: string; focus?: PresentationMaterial['focus'] }
+
 function StageImage({ projectId, material, layer, fallbackKey }: { projectId: string; material: PresentationMaterial; layer: 'background' | 'character'; fallbackKey: string }) {
   const src = projectFileAssetURL(projectId, material.path)
   const focusX = material.focus?.x, focusY = material.focus?.y
-  const [state, setState] = useState<{ fallbackKey: string; loaded?: { src: string; name: string; focus?: PresentationMaterial['focus'] } }>({ fallbackKey })
-  if (state.fallbackKey !== fallbackKey) setState({ fallbackKey, loaded: state.loaded?.src === src ? state.loaded : undefined })
+  const [state, setState] = useState<{ fallbackKey: string; loaded?: LoadedStageImage; previous?: LoadedStageImage }>({ fallbackKey })
+  if (state.fallbackKey !== fallbackKey) setState({ fallbackKey, loaded: state.loaded?.src === src ? state.loaded : undefined, previous: undefined })
   const latestMetaRef = useRef({ name: material.name, focus: material.focus })
   latestMetaRef.current = { name: material.name, focus: material.focus }
   useEffect(() => {
@@ -56,19 +58,58 @@ function StageImage({ projectId, material, layer, fallbackKey }: { projectId: st
     const img = new Image()
     img.onload = () => {
       void (typeof img.decode === 'function' ? img.decode() : Promise.resolve())
-        .then(() => { if (!cancelled) setState((c) => ({ ...c, loaded: { src, name: latestMetaRef.current.name, focus: latestMetaRef.current.focus } })) })
+        .then(() => {
+          if (cancelled) return
+          const nextLoaded: LoadedStageImage = { src, name: latestMetaRef.current.name, focus: latestMetaRef.current.focus }
+          setState((c) => ({
+            ...c,
+            previous: layer === 'background' && c.loaded && c.loaded.src !== src ? c.loaded : undefined,
+            loaded: nextLoaded,
+          }))
+        })
         .catch(() => { if (!cancelled) console.warn('[story-presentation] image decoding failed', { path: material.path }) })
     }
     img.onerror = () => console.warn('[story-presentation] image loading failed', { path: material.path })
     img.src = src
     return () => { cancelled = true; img.onload = null; img.onerror = null; img.src = '' }
-  }, [src, material.path])
+  }, [layer, src, material.path])
+
+  useEffect(() => {
+    if (!state.previous) return
+    const timer = window.setTimeout(() => setState((c) => (c.previous ? { ...c, previous: undefined } : c)), 320)
+    return () => window.clearTimeout(timer)
+  }, [state.previous])
 
   if (!state.loaded) return null
   const activeFocus = state.loaded.src === src ? (focusX !== undefined && focusY !== undefined ? { x: focusX, y: focusY } : undefined) : state.loaded.focus
-  return layer === 'background'
-    ? <CoverImage data-stage-layer={layer} src={state.loaded.src} alt={state.loaded.src === src ? material.name : state.loaded.name} focus={activeFocus} draggable={false} className="absolute inset-0 h-full w-full animate-in fade-in duration-200 motion-reduce:animate-none" />
-    : <img data-stage-layer={layer} src={state.loaded.src} alt={state.loaded.src === src ? material.name : state.loaded.name} decoding="async" draggable={false} className="h-full w-auto max-w-full object-contain object-bottom animate-in fade-in duration-200 motion-reduce:animate-none" />
+  if (layer === 'background') {
+    return (
+      <>
+        {state.previous && (
+          <CoverImage
+            key={`prev:${state.previous.src}`}
+            src={state.previous.src}
+            alt={state.previous.name}
+            focus={state.previous.focus}
+            decoding="sync"
+            draggable={false}
+            className="absolute inset-0 h-full w-full"
+          />
+        )}
+        <CoverImage
+          key={state.loaded.src}
+          data-stage-layer={layer}
+          src={state.loaded.src}
+          alt={state.loaded.src === src ? material.name : state.loaded.name}
+          focus={activeFocus}
+          decoding="sync"
+          draggable={false}
+          className="absolute inset-0 h-full w-full animate-in fade-in duration-300 motion-reduce:animate-none"
+        />
+      </>
+    )
+  }
+  return <img data-stage-layer={layer} src={state.loaded.src} alt={state.loaded.src === src ? material.name : state.loaded.name} decoding="sync" draggable={false} className="h-full w-auto max-w-full object-contain object-bottom animate-in fade-in duration-200 motion-reduce:animate-none" />
 }
 
 type PlaybackStatus = 'paused' | 'loading' | 'playing' | 'blocked' | 'error'

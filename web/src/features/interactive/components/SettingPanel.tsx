@@ -66,10 +66,11 @@ interface SettingPanelProps {
 }
 
 export function SettingPanel(props: SettingPanelProps) {
+  const { t } = useTranslation()
   const { mode = 'lore', projectId, tellers = EMPTY_TELLERS, storyDirectors = EMPTY_STORY_DIRECTORS, imagePresets = EMPTY_IMAGE_PRESETS, onTellersChange, onStoryDirectorsChange, onImagePresetsChange, embedded = false, toolNavigationIntent } = props
   if (mode === 'teller') {
     return (
-      <Suspense fallback={<LoadingState label="" className="h-full min-h-0" />}>
+      <Suspense fallback={<LoadingState label={t('router.loading')} className="h-full min-h-0" />}>
         <LazyPresetSettingsPanel projectId={projectId} tellers={tellers} storyDirectors={storyDirectors} imagePresets={imagePresets} onTellersChange={onTellersChange} onStoryDirectorsChange={onStoryDirectorsChange} onImagePresetsChange={onImagePresetsChange} embedded={embedded} toolNavigationIntent={toolNavigationIntent} />
       </Suspense>
     )

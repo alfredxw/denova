@@ -24,7 +24,10 @@ interface GraphLayout {
 }
 
 const DEFAULT_METRICS: GraphMetrics = { columnWidth: 220, laneHeight: 74, nodeCardWidth: 176, nodeDotX: 18, nodeCenterY: 26, left: 32, top: 26, right: 72, bottom: 24 }
-const BRANCH_COLORS = ['#7fa7d9', '#d6aa62', '#81b38d', '#c98c8c', '#a795d8', '#72b8b7'].map((color) => ({ color, colorSoft: `color-mix(in srgb, ${color} 14%, transparent)` }))
+const BRANCH_COLORS = ['#7fa7d9', '#d6aa62', '#81b38d', '#c98c8c', '#a795d8', '#72b8b7'].map((color) => ({
+  color,
+  colorSoft: `color-mix(in srgb, ${color} 14%, color-mix(in srgb, var(--nova-surface) 84%, transparent))`,
+}))
 const isEmptyBranch = (b: BranchSummary, branchesWithNodes: ReadonlySet<string>) => b.id !== 'main' && b.head === b.from_event && !branchesWithNodes.has(b.id)
 const scrollToPoint = (el: HTMLElement, left: number, top: number, behavior: ScrollBehavior) =>
   typeof el.scrollTo === 'function' ? el.scrollTo({ left, top, behavior }) : ((el.scrollLeft = left), (el.scrollTop = top))
@@ -227,7 +230,7 @@ function DesktopTimelineView({ snapshot, nodes, graphBranches, currentBranchId, 
             {layout.positionedNodes.map(({ node, x, y, color, colorSoft }) => (
               <button
                 key={node.id} type="button" data-no-drag onClick={() => onSelectNode(node)}
-                className={`absolute z-10 flex h-[52px] cursor-pointer items-center gap-2 overflow-hidden rounded-[var(--nova-radius)] border px-3 py-1.5 text-left shadow-[0_8px_18px_rgba(0,0,0,0.20)] transition ${node.id === selectedId ? 'text-[var(--nova-text)] ring-2 ring-white/10' : node.current ? 'text-[var(--nova-text)]' : 'border-[var(--nova-border)] text-[var(--nova-text-muted)] hover:border-[var(--nova-active)] hover:text-[var(--nova-text)]'}`}
+                className={`absolute z-10 flex h-[52px] cursor-pointer items-center gap-2 overflow-hidden rounded-[var(--nova-radius)] border px-3 py-1.5 text-left shadow-[0_8px_18px_rgba(0,0,0,0.20)] backdrop-blur-sm transition ${node.id === selectedId ? 'text-[var(--nova-text)] ring-2 ring-white/10' : node.current ? 'text-[var(--nova-text)]' : 'border-[var(--nova-border)] text-[var(--nova-text-muted)] hover:border-[var(--nova-active)] hover:text-[var(--nova-text)]'}`}
                 style={{ left: x, top: y, width: layout.metrics.nodeCardWidth, background: node.id === selectedId ? `linear-gradient(180deg, rgba(50,50,50,0.96), ${colorSoft})` : colorSoft, borderColor: node.id === selectedId || node.current ? color : undefined, boxShadow: node.id === selectedId ? `0 10px 24px rgba(0,0,0,0.28), 0 0 0 1px ${color}33` : undefined }}
                 aria-label={t('branchTimeline.nodeAria', { index: nodeOrderByID.get(node.id) || 1, title: node.title, state: node.current ? t('branchTimeline.currentNode') : node.terminal ? t('branchTimeline.terminalNode') : '' })}
               >
