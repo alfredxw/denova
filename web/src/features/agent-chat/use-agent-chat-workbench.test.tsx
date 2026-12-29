@@ -5,6 +5,7 @@ import { tabKey } from './tab-state'
 import { useAgentChatWorkbench } from './use-agent-chat-workbench'
 
 const apiMocks = vi.hoisted(() => ({
+  AGENT_CHAT_PROJECT_UPDATED_EVENT: 'nova:agent-chat-project-updated',
   createAgentChatSession: vi.fn(),
   deleteAgentChatSession: vi.fn(),
   getAgentChatActivity: vi.fn().mockResolvedValue([]),
@@ -59,5 +60,11 @@ it('clears cached conversation state when closing agent tabs', async () => {
 
   expect(readConversationState(key).sessionId).toBe('')
   expect(readConversationState(key).messages).toHaveLength(0)
+
+  const initialCalls = apiMocks.getAgentChatProjects.mock.calls.length
+  act(() => {
+    window.dispatchEvent(new CustomEvent(apiMocks.AGENT_CHAT_PROJECT_UPDATED_EVENT, { detail: { projectId: 'proj-1' } }))
+  })
+  await waitFor(() => expect(apiMocks.getAgentChatProjects.mock.calls.length).toBeGreaterThan(initialCalls))
   unmount()
 })

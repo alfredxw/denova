@@ -4,7 +4,7 @@ import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersi
 import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/settings/query'
 import { toast } from '@/lib/toast'
 import type { AgentChatPendingAction } from './AgentChatConversationTab'
-import { createAgentChatSession, deleteAgentChatSession, getAgentChatActivity, getAgentChatProjects, renameAgentChatSession, type AgentChatHistoryItem, type AgentChatProject, type AgentChatSession } from './api'
+import { AGENT_CHAT_PROJECT_UPDATED_EVENT, createAgentChatSession, deleteAgentChatSession, getAgentChatActivity, getAgentChatProjects, renameAgentChatSession, type AgentChatHistoryItem, type AgentChatProject, type AgentChatSession } from './api'
 import { clearConversationState } from './conversation-state-store'
 import { AGENT_CHAT_SESSION_NAVIGATION_EVENT, completeAgentChatSessionNavigation, pendingAgentChatSessionNavigation, type AgentChatSessionNavigationTarget } from './session-navigation'
 import {
@@ -93,6 +93,18 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
     life.current.mounted = true
     return () => { life.current.mounted = false }
   }, [])
+
+  useEffect(() => {
+    const onProjectUpdated = () => {
+      life.current.lastRefreshAt = 0
+      if (active) {
+        life.current.lastRefreshAt = Date.now()
+        void refreshProjects()
+      }
+    }
+    window.addEventListener(AGENT_CHAT_PROJECT_UPDATED_EVENT, onProjectUpdated)
+    return () => window.removeEventListener(AGENT_CHAT_PROJECT_UPDATED_EVENT, onProjectUpdated)
+  }, [active, refreshProjects])
 
   useEffect(() => {
     if (!active) return

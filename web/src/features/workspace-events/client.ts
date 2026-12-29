@@ -42,11 +42,14 @@ export function subscribeProjectFileEvents(projectId: string, onChange: (event: 
 
   const observe = async (signal: AbortSignal) => {
     let delay = INITIAL_DELAY_MS
+    let hasConnectedOnce = false
     while (active() && !signal.aborted) {
       let reader: ReadableStreamDefaultReader<SSEEvent> | null = null
       try {
         const stream = await openStream(projectId, signal)
         if (!active() || signal.aborted) { await stream.cancel(); return }
+        if (hasConnectedOnce) enqueue(resync())
+        hasConnectedOnce = true
         delay = INITIAL_DELAY_MS
         reader = activeReader = stream.getReader()
         for (let chunk = await reader.read(); !chunk.done && active() && !signal.aborted; chunk = await reader.read()) {

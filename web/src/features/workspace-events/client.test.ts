@@ -66,18 +66,23 @@ describe('subscribeProjectFileEvents', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['remote-access'] }); d2()
   })
 
-  it('reconnects with backoff after disconnect and survives BFCache pagehide/pageshow', async () => {
+  it('reconnects with backoff after disconnect, emits resync on reconnect, and survives BFCache pagehide/pageshow', async () => {
     vi.useFakeTimers(); vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const closedFirst = new ReadableStream<Uint8Array>({ start(c) { c.close() } })
     const fetchMock = vi.fn().mockRejectedValueOnce(new Error('network reset'))
+      .mockResolvedValueOnce(new Response(closedFirst, { status: 200 }))
       .mockResolvedValueOnce(new Response(controlledSSE().body, { status: 200 }))
       .mockResolvedValueOnce(new Response(controlledSSE().body, { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     const onChange = vi.fn(), dispose = subscribeProjectFileEvents('project-demo', onChange)
-    await vi.advanceTimersByTimeAsync(300); expect(fetchMock).toHaveBeenCalledTimes(2)
-    pageEvent('pagehide', true); pageEvent('pageshow', true)
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(700); expect(fetchMock).toHaveBeenCalledTimes(3)
     await flush()
     expect(onChange).toHaveBeenCalledWith({ project_id: 'project-demo', source: 'direct-sse', resync: true, changes: [] })
+    const callsBeforeBFCache = onChange.mock.calls.length
+    pageEvent('pagehide', true); pageEvent('pageshow', true)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await flush()
+    expect(onChange.mock.calls.length).toBeGreaterThan(callsBeforeBFCache)
     dispose()
   })
 })

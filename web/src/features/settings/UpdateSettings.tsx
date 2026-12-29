@@ -63,6 +63,7 @@ export function useUpdateSettings() {
   const [state, setState] = useState<UpdateState>(() => ({ status: null, completedUpdate: null, installResult: null, installProgress: null, operation: 'checking', updateError: null, backgroundError: null, activeWork: false, distribution: desktopBridge() ? 'desktop' : 'web' }))
   const patch = useCallback((p: Partial<UpdateState> | ((s: UpdateState) => Partial<UpdateState>)) => setState(cur => ({ ...cur, ...(typeof p === 'function' ? p(cur) : p) })), [])
   const reqActive = useRef(false), restartTarget = useRef<{ id: string; monitoring: boolean } | null>(null), cancelReload = useRef<(() => void) | undefined>(undefined)
+  const wakePollRef = useRef<(() => void) | null>(null)
 
   const monitorRestart = useCallback((target: { id: string; version: string }) => {
     if (restartTarget.current?.id === target.id) return
@@ -123,9 +124,11 @@ export function useUpdateSettings() {
       if (document.visibilityState === 'visible') void poll()
       else clearTimeout(timer)
     }
+    wakePollRef.current = () => { schedule(2000) }
     void poll()
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      wakePollRef.current = null
       c.abort()
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
@@ -139,7 +142,11 @@ export function useUpdateSettings() {
     try { await fn() } catch (e) {
       if (!recover) patch({ updateError: (e as Error).message, operation: 'idle' })
       else { patch({ updateError: (e as Error).message, installResult: null }); try { await syncStatus() } catch { patch({ operation: 'idle' }) } }
-    } finally { reqActive.current = false }
+    } finally {
+      reqActive.current = false
+      // Restart status polling if an action moved the server into waiting/staged/active work after an idle stop.
+      wakePollRef.current?.()
+    }
   }, [patch, syncStatus])
 
   const runApply = (when: 'now' | 'when_idle' | 'cancel' = 'now') => {

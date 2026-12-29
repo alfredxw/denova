@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -56,8 +58,20 @@ func (h *Handlers) registerSettingsRoutes(api, projects *route.RouterGroup) {
 			writeError(c, 500, err.Error())
 			return
 		}
-		c.Response.Header.Set("Cache-Control", "public, max-age=3600")
-		c.JSON(200, catalog)
+		payload, err := json.Marshal(catalog)
+		if err != nil {
+			writeError(c, 500, err.Error())
+			return
+		}
+		sum := sha256.Sum256(payload)
+		etag := `"` + hex.EncodeToString(sum[:12]) + `"`
+		c.Response.Header.Set("Cache-Control", "no-cache")
+		c.Response.Header.Set("ETag", etag)
+		if etagMatches(string(c.Request.Header.Peek("If-None-Match")), etag) {
+			c.SetStatusCode(304)
+			return
+		}
+		c.Data(200, "application/json; charset=utf-8", payload)
 	})
 	api.POST("/models/discover", probeHandler(modelsapp.IsProviderRequestError, func(ctx context.Context, r modelProfileProbeReq) (any, error) {
 		return h.app.Models().List(ctx, r.Endpoint, r.Profile)
@@ -150,6 +164,20 @@ func writeSettingsSnapshot(c *app.RequestContext, layered config.LayeredSettings
 		config.LayeredSettings
 		AgentConfiguration map[string]agentruntime.AgentConfiguration `json:"agent_configuration"`
 	}{layered, agentruntime.ProjectAgentConfiguration(layered.Effective)})
+}
+
+func etagMatches(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for part := range strings.SplitSeq(header, ",") {
+		candidate := strings.TrimSpace(part)
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == target {
+			return true
+		}
+	}
+	return false
 }
 
 func settingsTarget(c *app.RequestContext) appsettings.Target {
