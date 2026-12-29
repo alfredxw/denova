@@ -546,9 +546,10 @@ func (r *cycleRun) runMaintenanceGate(gateCtx context.Context, call *modelCall, 
 	if err != nil {
 		return nil, err
 	}
+	operationID := string(r.req.Snapshot.OperationID)
 	failureLimit := normalizedAutomaticCompactionFailureLimit(r.prep.definition.Execution)
 	checkpointID := fmt.Sprintf("compaction-%s-%d-%d", r.req.Snapshot.OperationID, r.req.Snapshot.Cycle, max(r.comp.Revision, r.compStorage.Revision)+1)
-	if healthPresent && health.Fingerprint == fp && health.ConsecutiveFailures >= failureLimit {
+	if healthPresent && health.matchesAttempt(operationID, fp) && health.ConsecutiveFailures >= failureLimit {
 		if err := r.emit(LiveEvent{Payload: agentevent.CompactionSkipped{
 			ID: checkpointID, Reason: "consecutive_failure_fuse", Automatic: true,
 			ConsecutiveFailures: health.ConsecutiveFailures, FailureFuseOpen: true, Metrics: r.comp.Metrics,
@@ -600,15 +601,7 @@ func (r *cycleRun) runMaintenanceGate(gateCtx context.Context, call *modelCall, 
 		if gateCtx.Err() != nil {
 			return nil, gateCtx.Err()
 		}
-		n := 1
-		if healthPresent && health.Fingerprint == fp {
-			n = health.ConsecutiveFailures + 1
-		}
-		reason := strings.TrimSpace(compactErr.Error())
-		if len(reason) > 512 {
-			reason = reason[:512]
-		}
-		nextHealth := compactionHealthState{Fingerprint: fp, ConsecutiveFailures: n, FailureCode: reason}
+		nextHealth := nextCompactionHealth(health, healthPresent, operationID, fp, compactErr)
 		enc, err := json.Marshal(nextHealth)
 		if err != nil {
 			return nil, err
@@ -1041,6 +1034,19 @@ func startEngineControls(ctx context.Context, controls <-chan Control, cycle int
 	w := &engineControls{ctx: workCtx, cancel: cancel, done: make(chan struct{}), ended: make(chan struct{}), cycle: cycle}
 	var endOnce sync.Once
 	finish := func() { endOnce.Do(func() { close(w.ended) }) }
+	drain := func() {
+		for {
+			select {
+			case c, ok := <-controls:
+				if !ok {
+					return
+				}
+				w.handle(c)
+			default:
+				return
+			}
+		}
+	}
 	agentasync.SafeGo(func() {
 		defer finish()
 		for {
@@ -1051,8 +1057,12 @@ func startEngineControls(ctx context.Context, controls <-chan Control, cycle int
 				}
 				w.handle(c)
 			case <-w.done:
+				// Drain already-buffered controls before returning so a preempt,
+				// abort, or suspend queued right as the loop finishes is not lost.
+				drain()
 				return
 			case <-w.ctx.Done():
+				drain()
 				return
 			}
 		}

@@ -64,9 +64,16 @@ func TestAgentManagerBudgetIdentityAndElision(t *testing.T) {
 	check(t, mgr.SummaryLimitBytes() == totalBytes, "summary limit=%d want=%d", mgr.SummaryLimitBytes(), totalBytes)
 
 	baseCfg := &config.Config{OpenAIContextWindowTokens: 100_000}
-	small, err := NewAgentManagerForModel(baseCfg, config.AgentKindIDE, 12_000)
-	large, err2 := NewAgentManagerForModel(baseCfg, config.AgentKindIDE, 24_000)
+	small, err := NewAgentManagerForModel(baseCfg, config.AgentKindIDE, 12_000, 0)
+	large, err2 := NewAgentManagerForModel(baseCfg, config.AgentKindIDE, 24_000, 0)
 	check(t, err == nil && err2 == nil && small.Identity() != large.Identity(), "model window identity mismatch: %v / %v", err, err2)
+
+	limit := 3000
+	profileCfg := &config.Config{OpenAIContextWindowTokens: 100_000, ModelProfiles: []config.ModelProfileSettings{{ID: "default", MaxTokens: &limit}}}
+	fromProfile, errP := NewAgentManager(profileCfg, config.AgentKindIDE)
+	explicitMax, errE := NewAgentManagerForModel(profileCfg, config.AgentKindIDE, 100_000, limit)
+	unboundedMax, errU := NewAgentManagerForModel(profileCfg, config.AgentKindIDE, 100_000, 0)
+	check(t, errP == nil && errE == nil && errU == nil && fromProfile.Identity() == explicitMax.Identity() && fromProfile.Identity() != unboundedMax.Identity(), "profile max output tokens identity mismatch: %v / %v / %v", errP, errE, errU)
 
 	msgs := []*agentschema.Message{agentschema.UserMessage(strings.Repeat("history ", 200)), agentschema.AssistantMessage("answer", nil), agentschema.UserMessage("continue")}
 	plan, err := small.Plan(context.Background(), agentcompaction.CompactionPlanRequest{

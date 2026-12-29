@@ -140,3 +140,71 @@ func TestColdSummaryImageBatchingAndRejection(t *testing.T) {
 		t.Fatalf("mismatched image accepted: calls=%d err=%v", *calls2, err)
 	}
 }
+
+func TestSummaryReservesOutputBudgetAndInvalidReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		window, summaryBytes, maxOut     int
+		wantOutput, wantSafety           int
+	}{
+		{"large window exceeds old 8192 cap", 1_000_000, 256 << 10, 0, 40_000, 10_000},
+		{"explicit smaller max output caps reserve", 1_000_000, 256 << 10, 4_000, 4_000, 10_000},
+		{"summary limit bytes caps reserve", 1_000_000, 64 << 10, 0, 16_384, 10_000},
+		{"small window stays bounded", 16_000, 256 << 10, 0, 640, 160},
+		{"windowless uses bytes and model limit", 0, 256 << 10, 30_000, 30_000, 512},
+	} {
+		out, safety := summaryReserves(tc.window, tc.summaryBytes, tc.maxOut)
+		if out != tc.wantOutput || safety != tc.wantSafety {
+			t.Fatalf("%s: got (%d, %d), want (%d, %d)", tc.name, out, safety, tc.wantOutput, tc.wantSafety)
+		}
+	}
+
+	source := []*agentschema.Message{agentschema.UserMessage("task"), agentschema.AssistantMessage("done", nil)}
+	primary := append([]*agentschema.Message{agentschema.SystemMessage("sys")}, append(source, agentschema.UserMessage("next"))...)
+	largeContent := strings.Repeat("checkpoint ", 4_000)
+	for _, tc := range []struct {
+		name      string
+		maxOut    int
+		wantLimit string
+	}{
+		{"large checkpoint accepted without cap", 0, ""},
+		{"explicit cap reports budget details", 9_000, "token_limit=9000"},
+	} {
+		model := testkit.NewScriptedModel(testkit.TextStep(largeContent))
+		snap := (&agentmodel.ModelCall{Model: model, Messages: primary}).Snapshot()
+		sum, _ := ModelSummarizer(ModelSummarizerConfig{})
+		res, err := sum.Summarize(t.Context(), SummaryRequest{
+			Messages: source, ModelSnapshot: snap, ContextWindowTokens: 1_000_000,
+			SummaryLimitBytes: 256 << 10, HardLimitBytes: 1 << 20, MaxOutputTokens: tc.maxOut,
+		})
+		if tc.wantLimit != "" {
+			if err == nil || !strings.Contains(err.Error(), "checkpoint exceeds output budget") || !strings.Contains(err.Error(), tc.wantLimit) {
+				t.Fatalf("%s: res=%#v err=%v", tc.name, res, err)
+			}
+			continue
+		}
+		if err != nil || res.Summary != strings.TrimSpace(largeContent) {
+			t.Fatalf("%s: err=%v len=%d", tc.name, err, len(res.Summary))
+		}
+		if got := model.Calls()[0].Options.MaxTokens; got == nil || *got != 40_000 {
+			t.Fatalf("%s: max tokens=%v want 40000", tc.name, got)
+		}
+	}
+
+	sum := &modelSummarizer{}
+	for _, tc := range []struct {
+		name string
+		msg  *agentschema.Message
+		want string
+	}{
+		{"wrong role", agentschema.UserMessage("bad"), "unexpected role"},
+		{"tool calls", agentschema.AssistantMessage("", []agentschema.ToolCall{{ID: "c1", Function: agentschema.FunctionCall{Name: "read"}}}), "unexpected tool calls"},
+		{"empty content", agentschema.AssistantMessage("   ", nil), "empty content"},
+	} {
+		m := testkit.NewScriptedModel(testkit.ModelStep{Message: tc.msg})
+		snap := (&agentmodel.ModelCall{Model: m, Messages: []*agentschema.Message{agentschema.UserMessage("src")}}).Snapshot()
+		if _, err := sum.complete(t.Context(), snap, SummaryRequest{SummaryLimitBytes: 4096}, 1000); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err=%v want %q", tc.name, err, tc.want)
+		}
+	}
+}

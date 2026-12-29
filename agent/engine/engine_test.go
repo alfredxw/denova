@@ -941,3 +941,64 @@ func TestCompactionPostValidationAndElision(t *testing.T) {
 		}
 	})
 }
+
+func TestEngineControlsDrainBufferedOnStop(t *testing.T) {
+	for i := range 100 {
+		ch := make(chan Control, 2)
+		ch <- Control{Kind: ControlPreempt, TargetCycle: 1}
+		_, w := startEngineControls(t.Context(), ch, 1)
+		w.stop()
+		if got := w.kind(); got != ControlPreempt {
+			t.Fatalf("iter %d: buffered preempt lost on stop: got %q, want %q", i, got, ControlPreempt)
+		}
+	}
+
+	staleCh := make(chan Control, 1)
+	staleCh <- Control{Kind: ControlPreempt, TargetCycle: 1}
+	_, stale := startEngineControls(t.Context(), staleCh, 2)
+	stale.stop()
+	if got := stale.kind(); got != "" {
+		t.Fatalf("stale preempt for previous cycle was not ignored: got %q", got)
+	}
+
+	prioCh := make(chan Control, 2)
+	prioCh <- Control{Kind: ControlPreempt, TargetCycle: 1}
+	prioCh <- Control{Kind: ControlAbort}
+	_, prio := startEngineControls(t.Context(), prioCh, 1)
+	prio.stop()
+	if got := prio.kind(); got != ControlAbort {
+		t.Fatalf("abort did not supersede buffered preempt on stop: got %q, want %q", got, ControlAbort)
+	}
+}
+
+func TestAutomaticCompactionHealthPerOperationAndLegacyFallback(t *testing.T) {
+	failure := errors.New("Compaction model returned an invalid checkpoint: unexpected tool calls (1)")
+	var health compactionHealthState
+	present := false
+	for i := 1; i <= 3; i++ {
+		health = nextCompactionHealth(health, present, "run-1", fmt.Sprintf("fp-%d", i), failure)
+		present = true
+		if health.OperationID != "run-1" || health.ConsecutiveFailures != i {
+			t.Fatalf("iter %d: health=%#v", i, health)
+		}
+		if open := health.matchesAttempt("run-1", "other-fp") && health.ConsecutiveFailures >= 3; open != (i >= 3) {
+			t.Fatalf("iter %d: fuse open=%v want %v", i, open, i >= 3)
+		}
+	}
+	fresh := nextCompactionHealth(health, true, "run-2", "fp-3", failure)
+	if fresh.OperationID != "run-2" || fresh.ConsecutiveFailures != 1 {
+		t.Fatalf("new run inherited fuse: %#v", fresh)
+	}
+	if trunc := nextCompactionHealth(compactionHealthState{}, false, "run-1", "fp", errors.New(strings.Repeat("x", 700))); len(trunc.FailureCode) != 512 {
+		t.Fatalf("failure code length=%d want 512", len(trunc.FailureCode))
+	}
+	legacy, ok, err := compactionHealthStateFrom(map[string]json.RawMessage{
+		agenthistory.CompactionHealthCapability: json.RawMessage(`{"fingerprint":"legacy-fp","consecutive_failures":2,"failure_code":"old"}`),
+	})
+	if err != nil || !ok || !legacy.matchesAttempt("run-1", "legacy-fp") || legacy.matchesAttempt("run-1", "other-fp") {
+		t.Fatalf("legacy decode/match failed: health=%#v ok=%v err=%v", legacy, ok, err)
+	}
+	if upgraded := nextCompactionHealth(legacy, true, "run-1", "legacy-fp", errors.New("still failing")); upgraded.OperationID != "run-1" || upgraded.ConsecutiveFailures != 3 {
+		t.Fatalf("legacy upgrade=%#v", upgraded)
+	}
+}

@@ -135,7 +135,8 @@ func buildRootAgent(
 	}
 
 	toolSettings := config.ResolveAgentTools(cfg, kind)
-	ctxWindow := config.ResolveAgentModel(cfg, kind).ContextWindowTokens
+	resolvedRootModel := config.ResolveAgentModel(cfg, kind)
+	ctxWindow := resolvedRootModel.ContextWindowTokens
 	maxInputBytes := config.ResolveAgentContext(cfg, kind).MaxProviderInputBytes
 	prompt, tools, middlewares, err := buildChatAssembly(ctx, cfg, kind, kind, comp, modelCfg, toolSettings, true, extraMW, host.RootTools, host.ReadAdapters, factory, ctxWindow, maxInputBytes)
 	if err != nil {
@@ -158,7 +159,7 @@ func buildRootAgent(
 			}
 			general, err := buildChildDefinition(cfg, kind, producttools.GeneralSubAgentName,
 				"Use for an independently scoped research, code-investigation, or multi-step execution task that returns findings to the parent Agent.",
-				gp, projectCtx, chatModel, modelID, ctxWindow, host.PluginTools, gt, gmw)
+				gp, projectCtx, chatModel, modelID, ctxWindow, modelMaxOutputTokens(resolvedRootModel.MaxTokens), host.PluginTools, gt, gmw)
 			if err != nil {
 				return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create general-purpose child Agent: %w", err)
 			}
@@ -377,7 +378,7 @@ func buildConfiguredSubAgents(
 		if err != nil {
 			return nil, fmt.Errorf("resolve sub Agent model identity id=%s: %w", sub.ID, err)
 		}
-		child, err := buildChildDefinition(cfg, parentKind, sub.ID, sub.Description, prompt, projectCtx, subModel, modelID, resolvedModel.ContextWindowTokens, pluginTools, tools, mws)
+		child, err := buildChildDefinition(cfg, parentKind, sub.ID, sub.Description, prompt, projectCtx, subModel, modelID, resolvedModel.ContextWindowTokens, modelMaxOutputTokens(resolvedModel.MaxTokens), pluginTools, tools, mws)
 		if err != nil {
 			return nil, err
 		}
@@ -386,12 +387,19 @@ func buildConfiguredSubAgents(
 	return out, nil
 }
 
+func modelMaxOutputTokens(limit *int) int {
+	if limit == nil || *limit <= 0 {
+		return 0
+	}
+	return *limit
+}
+
 func buildChildDefinition(
 	cfg *config.Config, parentKind, name, desc string, comp prompts.SystemPromptComposition,
 	projectCtx agentcontext.ContextSource, model agentmodel.BaseChatModel, modelID agentschema.CapabilityIdentity,
-	ctxWindow int, pluginTools agenttool.Toolset, tools []agenttool.ToolDefinition, mws []agentmiddleware.Middleware,
+	ctxWindow, maxOutputTokens int, pluginTools agenttool.Toolset, tools []agenttool.ToolDefinition, mws []agentmiddleware.Middleware,
 ) (agentdelegation.Child, error) {
-	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, parentKind, ctxWindow)
+	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, parentKind, ctxWindow, maxOutputTokens)
 	if err != nil {
 		return agentdelegation.Child{}, err
 	}

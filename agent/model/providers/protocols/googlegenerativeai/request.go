@@ -211,7 +211,13 @@ func assistantParts(message *agentschema.Message, config providers.ModelConfig) 
 		if err != nil {
 			return nil, fmt.Errorf("tool call %d arguments: %w", i, err)
 		}
-		parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: call.ID, Name: call.Function.Name, Args: args}})
+		part := &genai.Part{FunctionCall: &genai.FunctionCall{ID: call.ID, Name: call.Function.Name, Args: args}}
+		if i == 0 {
+			// Gemini documents this marker for portable tool history without a
+			// compatible signature. Only the first call in a parallel batch needs it.
+			part.ThoughtSignature = []byte("skip_thought_signature_validator")
+		}
+		parts = append(parts, part)
 	}
 	return parts, nil
 }

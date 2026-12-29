@@ -112,10 +112,17 @@ func (m *denovaManager) Compact(ctx context.Context, req publiccompaction.Compac
 	req.Messages = toolresult.ApplyContextPolicy(req.Messages, m.toolContextPolicy)
 	return m.CompactionManager.Compact(ctx, req)
 }
-func NewAgentManager(cfg *config.Config, agentKind string) (publiccompaction.CompactionManager, error) {
-	return NewAgentManagerForModel(cfg, agentKind, config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens)
+func resolvedMaxOutputTokens(limit *int) int {
+	if limit == nil || *limit <= 0 {
+		return 0
+	}
+	return *limit
 }
-func NewAgentManagerForModel(cfg *config.Config, policyKind string, contextWindowTokens int) (publiccompaction.CompactionManager, error) {
+func NewAgentManager(cfg *config.Config, agentKind string) (publiccompaction.CompactionManager, error) {
+	resolved := config.ResolveAgentModel(cfg, agentKind)
+	return NewAgentManagerForModel(cfg, agentKind, resolved.ContextWindowTokens, resolvedMaxOutputTokens(resolved.MaxTokens))
+}
+func NewAgentManagerForModel(cfg *config.Config, policyKind string, contextWindowTokens, maxOutputTokens int) (publiccompaction.CompactionManager, error) {
 	if contextWindowTokens <= 0 {
 		return nil, errors.New("Denova Compaction context window must be positive")
 	}
@@ -131,7 +138,7 @@ func NewAgentManagerForModel(cfg *config.Config, policyKind string, contextWindo
 	}
 	manager := publiccompaction.Standard(publiccompaction.StandardConfig{
 		Prompt: compactionDomainRequirements(policyKind) + "\n" + agentcontext.CompactionCheckpointSchema() + "\n" + s.CheckpointGuidance, Execution: modelio.ModelExecutionPolicy(cfg),
-		TriggerBytes: trigger, HardLimitBytes: hardLimit, SummaryLimitBytes: summaryLimit, ContextWindowTokens: contextWindowTokens, ReservedTokens: compRes + toolRes,
+		TriggerBytes: trigger, HardLimitBytes: hardLimit, SummaryLimitBytes: summaryLimit, ContextWindowTokens: contextWindowTokens, MaxOutputTokens: maxOutputTokens, ReservedTokens: compRes + toolRes,
 		TriggerRatio: s.CompactionThreshold, RecoveryBand: config.DefaultContextCompactionRecoveryBand, MinimumChangeTokens: max(256, contextWindowTokens/100),
 	})
 	if manager == nil {

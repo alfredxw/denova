@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/alfredxw/denova/agent/internal/testkit"
@@ -283,5 +287,108 @@ func TestStreamMultiTurnAndLegacyEmptyPartSanitization(t *testing.T) {
 	var saved []*genai.Part
 	if matched, err := providers.DecodeContinuation(resp.Extra, cfg2, &saved); err != nil || !matched || len(saved) != 1 || saved[0].Text != "ok" {
 		t.Fatalf("non-streaming continuation kept empty parts: matched=%v err=%v parts=%#v", matched, err, saved)
+	}
+}
+
+func TestStreamIgnoresSSEComments(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		last     string
+		wantCode int
+	}{
+		{name: "finish", last: `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"K"}]},"finishReason":"STOP"}]}`},
+		{name: "upstream error", last: `{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}`, wantCode: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1beta/models/gemini-test:streamGenerateContent" {
+					t.Errorf("path = %q", r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = io.WriteString(w, ": initial\n\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"O\"}]}}]}\n: comment inside the event\n\n")
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(w, ": keepalive\r\n\r\n:"+strings.Repeat("x", 8192)+"\ndata: "+tc.last+"\n\n")
+			}))
+			defer server.Close()
+
+			model := testkit.Must(NewAdapter().New(context.Background(), providers.ModelConfig{
+				Provider: "google-test", Protocol: providers.ProtocolGoogleGenerativeAI,
+				BaseURL: server.URL, Model: "gemini-test", APIKey: "secret", HTTPClient: server.Client(),
+			}))(t)
+			stream := testkit.Must(model.Stream(context.Background(), []*agentschema.Message{agentschema.UserMessage("ping")}))(t)
+			defer stream.Close()
+
+			var text strings.Builder
+			var finish string
+			for {
+				message, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					var apiErr *providers.APIError
+					if tc.wantCode != 0 && errors.As(err, &apiErr) && apiErr.StatusCode == tc.wantCode && apiErr.Message == "unavailable" {
+						if text.String() != "O" {
+							t.Fatalf("text before error = %q", text.String())
+						}
+						return
+					}
+					t.Fatal(err)
+				}
+				text.WriteString(message.Content)
+				if message.ResponseMeta != nil && message.ResponseMeta.FinishReason != "" {
+					finish = message.ResponseMeta.FinishReason
+				}
+			}
+			if tc.wantCode != 0 || text.String() != "OK" || finish != "STOP" {
+				t.Fatalf("text = %q, finish reason = %q, expected error code = %d", text.String(), finish, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestRequestReplaysToolHistoryAfterGeminiModelChange(t *testing.T) {
+	cfg := providers.ModelConfig{Provider: providers.ProviderGoogle, Protocol: providers.ProtocolGoogleGenerativeAI, Model: "gemini-4-argon"}
+	calls := []agentschema.ToolCall{
+		{ID: "first", Function: agentschema.FunctionCall{Name: "lookup", Arguments: `{"q":"first"}`}},
+		{ID: "second", Function: agentschema.FunctionCall{Name: "lookup", Arguments: `{"q":"second"}`}},
+	}
+	history := agentschema.AssistantMessage("Checking both entries.", calls)
+	continuation := testkit.Must(providers.NewContinuation(cfg, []*genai.Part{
+		genai.NewPartFromText(history.Content),
+		{FunctionCall: &genai.FunctionCall{ID: "first", Name: "lookup"}, ThoughtSignature: []byte("original-signature")},
+		{FunctionCall: &genai.FunctionCall{ID: "second", Name: "lookup"}},
+	}))(t)
+	history.Extra = map[string]any{providers.ExtraKeyContinuation: continuation}
+	input := []*agentschema.Message{
+		agentschema.UserMessage("Look up both entries."),
+		history,
+		agentschema.ToolMessage(agentschema.TextToolResult("one"), "first"),
+		agentschema.ToolMessage(agentschema.TextToolResult("two"), "second"),
+	}
+
+	for _, tc := range []struct{ model, signature string }{
+		{"gemini-4-argon", "original-signature"},
+		{"gemini-4-neon", "skip_thought_signature_validator"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			target := cfg
+			target.Model = tc.model
+			_, contents, err := requestContents(input, target)
+			testkit.MustOK(t, err)
+			parts, results := contents[1].Parts, contents[2].Parts
+			if len(parts) != 3 || len(results) != 2 || parts[0].Text != history.Content {
+				t.Fatalf("unexpected tool history: %v", contents)
+			}
+			if string(parts[1].ThoughtSignature) != tc.signature || len(parts[2].ThoughtSignature) != 0 {
+				t.Fatalf("unexpected signatures on first and second parallel calls: %q and %q", parts[1].ThoughtSignature, parts[2].ThoughtSignature)
+			}
+			for i, call := range calls {
+				if parts[i+1].FunctionCall.ID != call.ID || results[i].FunctionResponse.ID != call.ID ||
+					parts[i+1].FunctionCall.Args["q"] != call.ID || results[i].FunctionResponse.Name != "lookup" {
+					t.Fatalf("tool call or result %d was changed: %v", i, contents)
+				}
+			}
+		})
 	}
 }

@@ -20,9 +20,31 @@ import (
 )
 
 type compactionHealthState struct {
+	// OperationID scopes consecutive automatic compaction failures to one run;
+	// legacy records without it fall back to Fingerprint matching.
+	OperationID         string `json:"operation_id,omitempty"`
 	Fingerprint         string `json:"fingerprint"`
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	FailureCode         string `json:"failure_code,omitempty"`
+}
+
+func (h compactionHealthState) matchesAttempt(operationID, fingerprint string) bool {
+	if h.OperationID == "" {
+		return h.Fingerprint == fingerprint
+	}
+	return h.OperationID == operationID
+}
+
+func nextCompactionHealth(prev compactionHealthState, present bool, operationID, fingerprint string, failure error) compactionHealthState {
+	n := 1
+	if present && prev.matchesAttempt(operationID, fingerprint) {
+		n = prev.ConsecutiveFailures + 1
+	}
+	reason := strings.TrimSpace(failure.Error())
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	return compactionHealthState{OperationID: operationID, Fingerprint: fingerprint, ConsecutiveFailures: n, FailureCode: reason}
 }
 
 func normalizedAutomaticCompactionFailureLimit(policy agentexecution.ExecutionPolicy) int {

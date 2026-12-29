@@ -27,15 +27,19 @@ import (
 )
 
 func blockingModel(release <-chan struct{}, reply string) *testkit.ScriptedModel {
-	return testkit.NewScriptedModel(testkit.ModelStep{
-		StreamFn: func(ctx context.Context, _ []*agentschema.Message, _ ...agentmodel.ModelOption) (*agentstream.StreamReader[*agentschema.Message], error) {
-			select {
-			case <-release:
-				return agentstream.StreamReaderFromArray([]*agentschema.Message{agentschema.AssistantMessage(reply, nil)}), nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		},
+	// Use a handler model so pause/resume/abort flows that invoke Stream more
+	// than once do not exhaust a single-step scripted queue.
+	return testkit.NewHandlerModel(func(context.Context, int, []*agentschema.Message, ...agentmodel.ModelOption) testkit.ModelStep {
+		return testkit.ModelStep{
+			StreamFn: func(ctx context.Context, _ []*agentschema.Message, _ ...agentmodel.ModelOption) (*agentstream.StreamReader[*agentschema.Message], error) {
+				select {
+				case <-release:
+					return agentstream.StreamReaderFromArray([]*agentschema.Message{agentschema.AssistantMessage(reply, nil)}), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
 	})
 }
 

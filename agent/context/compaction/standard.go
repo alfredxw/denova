@@ -89,6 +89,8 @@ type SummaryRequest struct {
 	SummaryLimitBytes   int
 	HardLimitBytes      int
 	ContextWindowTokens int
+	// MaxOutputTokens is the configured model output limit, or 0 when unset.
+	MaxOutputTokens int
 }
 
 type Summarizer interface {
@@ -123,6 +125,8 @@ type StandardConfig struct {
 	TriggerRatio        float64
 	RecoveryBand        float64
 	MinimumChangeTokens int
+	// MaxOutputTokens caps the summary allowance when the model declares one.
+	MaxOutputTokens int
 }
 
 type standardManager struct {
@@ -179,7 +183,7 @@ func normalizeStandardConfig(cfg StandardConfig) (StandardConfig, agentschema.Ca
 	if cfg.TriggerBytes >= cfg.HardLimitBytes || cfg.ContextWindowTokens == 0 && cfg.KeepRecentBytes >= cfg.TriggerBytes {
 		return cfg, agentschema.CapabilityIdentity{}, errors.New("Compaction requires TriggerBytes < HardLimitBytes and, for byte-only policies, KeepRecentBytes < TriggerBytes")
 	}
-	if cfg.ContextWindowTokens < 0 || cfg.ReservedTokens < 0 || cfg.MinimumChangeTokens < 0 {
+	if cfg.ContextWindowTokens < 0 || cfg.ReservedTokens < 0 || cfg.MinimumChangeTokens < 0 || cfg.MaxOutputTokens < 0 {
 		return cfg, agentschema.CapabilityIdentity{}, errors.New("Compaction token limits cannot be negative")
 	}
 	if cfg.ContextWindowTokens > 0 {
@@ -199,8 +203,9 @@ func normalizeStandardConfig(cfg StandardConfig) (StandardConfig, agentschema.Ca
 		ContextWindowTokens, ReservedTokens                                                int
 		TriggerRatio, RecoveryBand                                                         float64
 		MinimumChangeTokens                                                                int
+		MaxOutputTokens                                                                    int
 	}{cfg.Summarizer.Identity(), cfg.TriggerBytes, cfg.KeepRecentBytes, cfg.KeepRecentGroups, cfg.HardLimitBytes, cfg.SummaryLimitBytes,
-		cfg.ContextWindowTokens, cfg.ReservedTokens, cfg.TriggerRatio, cfg.RecoveryBand, cfg.MinimumChangeTokens})
+		cfg.ContextWindowTokens, cfg.ReservedTokens, cfg.TriggerRatio, cfg.RecoveryBand, cfg.MinimumChangeTokens, cfg.MaxOutputTokens})
 	sum := sha256.Sum256(encoded)
 	return cfg, agentschema.CapabilityIdentity{Kind: "compaction.standard", Version: 1, ConfigHash: hex.EncodeToString(sum[:])}, nil
 }
@@ -248,7 +253,7 @@ func (m *standardManager) Plan(ctx context.Context, req CompactionPlanRequest) (
 	if m.config.ContextWindowTokens > 0 {
 		triggered = triggered || metrics.ProjectedTokensBefore >= int(float64(m.config.ContextWindowTokens)*m.config.TriggerRatio)
 		if _, builtin := m.config.Summarizer.(*modelSummarizer); builtin {
-			out, safety := summaryReserves(m.config.ContextWindowTokens, m.config.SummaryLimitBytes)
+			out, safety := summaryReserves(m.config.ContextWindowTokens, m.config.SummaryLimitBytes, m.config.MaxOutputTokens)
 			triggered = triggered || metrics.ProjectedTokensBefore+2048+out+safety >= m.config.ContextWindowTokens
 		}
 	}
@@ -291,7 +296,7 @@ func (m *standardManager) tokenGroupCount(ctx context.Context, req CompactionPla
 	if req.EstimateAfter == nil {
 		return 0, errors.New("token-based Compaction requires a runtime request projection")
 	}
-	summaryTokens, _ := summaryReserves(policy.ContextWindowTokens, m.config.SummaryLimitBytes)
+	summaryTokens, _ := summaryReserves(policy.ContextWindowTokens, m.config.SummaryLimitBytes, m.config.MaxOutputTokens)
 	summaryBytes := min(m.config.SummaryLimitBytes, summaryTokens*4)
 	target := min(int(float64(int(float64(policy.ContextWindowTokens)*policy.Threshold))*policy.RecoveryBand), metrics.ProjectedTokensBefore-policy.MinimumChangeTokens)
 	best := maximum
@@ -346,7 +351,7 @@ func (m *standardManager) Compact(ctx context.Context, req CompactionCompactRequ
 		Session: req.Session, Run: req.Run, Messages: agentschema.CloneMessages(req.Messages),
 		ModelSnapshot: req.ModelSnapshot, Current: req.Current,
 		SummaryLimitBytes: m.config.SummaryLimitBytes, HardLimitBytes: m.config.HardLimitBytes,
-		ContextWindowTokens: m.config.ContextWindowTokens,
+		ContextWindowTokens: m.config.ContextWindowTokens, MaxOutputTokens: m.config.MaxOutputTokens,
 	})
 }
 

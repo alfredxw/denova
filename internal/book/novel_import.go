@@ -776,9 +776,9 @@ func decodeNovelTextBytes(data []byte) (string, error) {
 		return score
 	}
 	if utf8.Valid(data) {
-		if text := string(data); penalty(text) == 0 {
-			return text, nil
-		}
+		// Valid UTF-8 is self-identifying; do not fall through to lossy UTF-16/GB18030
+		// heuristics just because the text contains literal U+FFFD or control chars.
+		return string(data), nil
 	}
 	bestText, bestScore := "", int(^uint(0)>>1)
 	for _, fn := range []func([]byte) ([]byte, error){
