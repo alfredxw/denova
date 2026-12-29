@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -13,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"denova/config"
 )
@@ -150,4 +152,76 @@ func TestImageEditsDeliverSourcesReferencesAndSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDefaultClientsConfigureBoundedTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{"service", NewService().client()},
+		{"nil_service", (*Service)(nil).client()},
+		{"comfyui_default", NewComfyUIAdapter(nil).httpClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.client == nil || tc.client.Timeout != DefaultRequestTimeout {
+				t.Fatalf("client timeout = %v, want %v", tc.client, DefaultRequestTimeout)
+			}
+			tr, ok := tc.client.Transport.(*http.Transport)
+			if !ok || tr == nil {
+				t.Fatalf("expected *http.Transport, got %T", tc.client.Transport)
+			}
+			if tr == http.DefaultTransport {
+				t.Fatal("image transport must not reuse or mutate process-wide http.DefaultTransport")
+			}
+			if tr.ResponseHeaderTimeout != DefaultResponseHeaderTimeout || tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil {
+				t.Fatalf("incomplete transport timeouts: header=%v tls=%v dial=%v", tr.ResponseHeaderTimeout, tr.TLSHandshakeTimeout, tr.DialContext != nil)
+			}
+			if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout == 0 || tr.HTTP2.PingTimeout == 0 {
+				t.Fatalf("expected HTTP/2 ping timeouts configured, got %+v", tr.HTTP2)
+			}
+		})
+	}
+}
+
+func TestComfyUIWaitForHistoryRespectsDeadlineAndPollTimeout(t *testing.T) {
+	t.Run("overall_deadline", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		t.Cleanup(server.Close)
+
+		adapter := NewComfyUIAdapter(server.Client())
+		adapter.historyTimeout = 80 * time.Millisecond
+		adapter.pollInterval = 10 * time.Millisecond
+		started := time.Now()
+		_, err := adapter.waitForHistory(context.Background(), config.ResolvedImageAPIProfile{BaseURL: server.URL}, "stalled-job")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("waitForHistory exceeded bounded deadline: %v", elapsed)
+		}
+	})
+
+	t.Run("per_poll_request_timeout", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		t.Cleanup(server.Close)
+
+		adapter := NewComfyUIAdapter(server.Client())
+		adapter.historyTimeout = 5 * time.Second
+		adapter.pollRequestTimeout = 60 * time.Millisecond
+		adapter.pollInterval = 10 * time.Millisecond
+		started := time.Now()
+		_, err := adapter.waitForHistory(context.Background(), config.ResolvedImageAPIProfile{BaseURL: server.URL}, "hung-poll")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected per-poll DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("per-poll timeout waited too long: %v", elapsed)
+		}
+	})
 }

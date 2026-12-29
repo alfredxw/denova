@@ -188,6 +188,21 @@ func (s *Service) resolveDraftProfile(endpoint config.ImageAPIEndpointSettings, 
 	return resolved, nil
 }
 
+const (
+	imagePingTimeout       = 90 * time.Second
+	comfyUIMetadataTimeout = 30 * time.Second
+)
+
+func withBoundTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (PingResult, error) {
 	resolved, err := s.resolveDraftProfile(endpoint, profile, false)
 	if err != nil {
@@ -199,8 +214,10 @@ func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSett
 		ImageAPIEndpoints:        []config.ImageAPIEndpointSettings{{ID: id, Name: endpoint.Name, Provider: resolved.Provider, Protocol: resolved.Protocol, APIKey: resolved.APIKey, BaseURL: resolved.BaseURL, Headers: resolved.Headers}},
 		ImageAPIProfiles:         []config.ImageAPIProfileSettings{{ID: id, Name: resolved.Name, EndpointID: id, Model: resolved.Model, DefaultSize: resolved.Size, DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution, DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat, ComfyUI: &resolved.ComfyUI}},
 	}
+	pingCtx, cancel := withBoundTimeout(ctx, imagePingTimeout)
+	defer cancel()
 	started := time.Now()
-	if _, err = imagegen.NewService().Generate(ctx, &cfg, imagegen.GenerateRequest{ProfileID: id, Prompt: "A plain white square on a plain white background.", N: 1}); err != nil {
+	if _, err = imagegen.NewService().Generate(pingCtx, &cfg, imagegen.GenerateRequest{ProfileID: id, Prompt: "A plain white square on a plain white background.", N: 1}); err != nil {
 		return PingResult{}, &providerRequestError{cause: fmt.Errorf("image ping: %w", err)}
 	}
 	return PingResult{OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID, Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model}, nil
@@ -211,7 +228,9 @@ func (s *Service) DiscoverComfyUIWorkflows(ctx context.Context, endpoint config.
 	if err != nil {
 		return imagegen.ComfyUIWorkflowCatalog{}, fmt.Errorf("discover ComfyUI workflows: %w", err)
 	}
-	catalog, err := imagegen.NewComfyUIAdapter(nil).DiscoverWorkflows(ctx, resolved)
+	metaCtx, cancel := withBoundTimeout(ctx, comfyUIMetadataTimeout)
+	defer cancel()
+	catalog, err := imagegen.NewComfyUIAdapter(nil).DiscoverWorkflows(metaCtx, resolved)
 	if err != nil {
 		return imagegen.ComfyUIWorkflowCatalog{}, &providerRequestError{cause: fmt.Errorf("discover ComfyUI workflows: %w", err)}
 	}
@@ -224,7 +243,9 @@ func (s *Service) LoadComfyUIWorkflow(ctx context.Context, endpoint config.Image
 	if err != nil {
 		return imagegen.ComfyUIWorkflowSnapshot{}, fmt.Errorf("load ComfyUI workflow: %w", err)
 	}
-	snapshot, err := imagegen.NewComfyUIAdapter(nil).LoadWorkflow(ctx, resolved, strings.TrimSpace(workflowPath))
+	metaCtx, cancel := withBoundTimeout(ctx, comfyUIMetadataTimeout)
+	defer cancel()
+	snapshot, err := imagegen.NewComfyUIAdapter(nil).LoadWorkflow(metaCtx, resolved, strings.TrimSpace(workflowPath))
 	if err != nil {
 		return imagegen.ComfyUIWorkflowSnapshot{}, &providerRequestError{cause: fmt.Errorf("load ComfyUI workflow: %w", err)}
 	}

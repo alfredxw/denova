@@ -27,19 +27,59 @@ const (
 	comfyUIHistoryPollInterval = 500 * time.Millisecond
 	maxComfyUIWorkflowBytes    = 5 << 20
 
+	// DefaultComfyUIHistoryTimeout bounds total wait time for one queued ComfyUI
+	// prompt so stalled or dropped jobs cannot poll forever.
+	DefaultComfyUIHistoryTimeout = 10 * time.Minute
+	// DefaultComfyUIPollRequestTimeout bounds each ComfyUI /history or metadata
+	// HTTP request so a stalled connection fails fast instead of hanging.
+	DefaultComfyUIPollRequestTimeout = 15 * time.Second
+	// DefaultComfyUISubmitTimeout bounds POST /prompt submission to ComfyUI.
+	DefaultComfyUISubmitTimeout = 30 * time.Second
+
 	comfyUIWorkflowStatusReady   = "ready"
 	comfyUIWorkflowStatusStale   = "stale"
 	comfyUIWorkflowStatusNotRun  = "not_run"
 	comfyUIWorkflowStatusInvalid = "invalid"
 )
 
-type ComfyUIAdapter struct{ httpClient *http.Client }
+type ComfyUIAdapter struct {
+	httpClient         *http.Client
+	historyTimeout     time.Duration
+	pollRequestTimeout time.Duration
+	pollInterval       time.Duration
+}
 
 func NewComfyUIAdapter(c *http.Client) *ComfyUIAdapter {
 	if c == nil {
-		c = &http.Client{}
+		c = defaultHTTPClient()
 	}
-	return &ComfyUIAdapter{httpClient: c}
+	return &ComfyUIAdapter{
+		httpClient:         c,
+		historyTimeout:     DefaultComfyUIHistoryTimeout,
+		pollRequestTimeout: DefaultComfyUIPollRequestTimeout,
+		pollInterval:       comfyUIHistoryPollInterval,
+	}
+}
+
+func (a *ComfyUIAdapter) effectiveHistoryTimeout() time.Duration {
+	if a != nil && a.historyTimeout > 0 {
+		return a.historyTimeout
+	}
+	return DefaultComfyUIHistoryTimeout
+}
+
+func (a *ComfyUIAdapter) effectivePollRequestTimeout() time.Duration {
+	if a != nil && a.pollRequestTimeout > 0 {
+		return a.pollRequestTimeout
+	}
+	return DefaultComfyUIPollRequestTimeout
+}
+
+func (a *ComfyUIAdapter) effectivePollInterval() time.Duration {
+	if a != nil && a.pollInterval > 0 {
+		return a.pollInterval
+	}
+	return comfyUIHistoryPollInterval
 }
 
 type comfyUIWorkflow map[string]any
@@ -126,7 +166,9 @@ func (a *ComfyUIAdapter) generate(ctx context.Context, profile config.ResolvedIm
 		NodeErrors map[string]any `json:"node_errors"`
 	}
 	headers := bearerHeaders(profile.APIKey, profile.Headers)
-	if err := doJSON(ctx, a.httpClient, http.MethodPost, endpoint, headers, map[string]any{"prompt": workflow, "client_id": uuid.NewString()}, &submitted); err != nil {
+	submitCtx, cancelSubmit := withDefaultTimeout(ctx, DefaultComfyUISubmitTimeout)
+	defer cancelSubmit()
+	if err := doJSON(submitCtx, a.httpClient, http.MethodPost, endpoint, headers, map[string]any{"prompt": workflow, "client_id": uuid.NewString()}, &submitted); err != nil {
 		return Result{}, err
 	}
 	if strings.TrimSpace(submitted.PromptID) == "" {
@@ -163,11 +205,21 @@ func (a *ComfyUIAdapter) generate(ctx context.Context, profile config.ResolvedIm
 }
 
 func (a *ComfyUIAdapter) waitForHistory(ctx context.Context, profile config.ResolvedImageAPIProfile, promptID string) (comfyUIHistoryEntry, error) {
-	ticker := time.NewTicker(comfyUIHistoryPollInterval)
+	timeout := a.effectiveHistoryTimeout()
+	waitCtx, cancelWait := withDefaultTimeout(ctx, timeout)
+	defer cancelWait()
+
+	ticker := time.NewTicker(a.effectivePollInterval())
 	defer ticker.Stop()
 	for {
+		pollCtx, cancelPoll := withDefaultTimeout(waitCtx, a.effectivePollRequestTimeout())
 		var history map[string]comfyUIHistoryEntry
-		if err := a.getJSON(ctx, profile, "history", promptID, nil, &history); err != nil {
+		err := a.getJSON(pollCtx, profile, "history", promptID, nil, &history)
+		cancelPoll()
+		if err != nil {
+			if ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return comfyUIHistoryEntry{}, fmt.Errorf("ComfyUI job %q timed out after %s: %w", promptID, timeout, context.DeadlineExceeded)
+			}
 			return comfyUIHistoryEntry{}, err
 		}
 		if entry, ok := history[promptID]; ok {
@@ -180,8 +232,11 @@ func (a *ComfyUIAdapter) waitForHistory(ctx context.Context, profile config.Reso
 			}
 		}
 		select {
-		case <-ctx.Done():
-			return comfyUIHistoryEntry{}, ctx.Err()
+		case <-waitCtx.Done():
+			if ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+				return comfyUIHistoryEntry{}, fmt.Errorf("ComfyUI job %q timed out after %s: %w", promptID, timeout, context.DeadlineExceeded)
+			}
+			return comfyUIHistoryEntry{}, waitCtx.Err()
 		case <-ticker.C:
 		}
 	}

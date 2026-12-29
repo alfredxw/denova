@@ -18,12 +18,14 @@ import (
 	"log/slog"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -31,7 +33,88 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-const maxImageAPIBytes = 64 << 20
+const (
+	maxImageAPIBytes = 64 << 20
+
+	// DefaultRequestTimeout bounds a single image API call or asset download so
+	// stalled proxies or upstream endpoints cannot hang indefinitely.
+	DefaultRequestTimeout = 360 * time.Second
+	// DefaultResponseHeaderTimeout bounds waiting for upstream image response
+	// headers while allowing slow synchronous image models to finish rendering.
+	DefaultResponseHeaderTimeout = 300 * time.Second
+
+	defaultDialTimeout           = 30 * time.Second
+	defaultKeepAliveIdle         = 15 * time.Second
+	defaultKeepAliveInterval     = 5 * time.Second
+	defaultKeepAliveCount        = 3
+	defaultTLSHandshakeTimeout   = 15 * time.Second
+	defaultExpectContinueTimeout = 1 * time.Second
+	defaultIdleConnTimeout       = 90 * time.Second
+	defaultH2SendPingTimeout     = 30 * time.Second
+	defaultH2PingTimeout         = 15 * time.Second
+	defaultH2WriteByteTimeout    = 30 * time.Second
+)
+
+var (
+	imageTransportOnce sync.Once
+	imageTransport     *http.Transport
+)
+
+// sharedImageTransport returns a hardened clone of http.DefaultTransport for
+// image provider calls without mutating the process-wide default transport.
+func sharedImageTransport() *http.Transport {
+	imageTransportOnce.Do(func() {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		var t *http.Transport
+		if ok && base != nil {
+			t = base.Clone()
+		} else {
+			t = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		dialer := &net.Dialer{
+			Timeout: defaultDialTimeout,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     defaultKeepAliveIdle,
+				Interval: defaultKeepAliveInterval,
+				Count:    defaultKeepAliveCount,
+			},
+		}
+		t.DialContext = dialer.DialContext
+		t.MaxIdleConnsPerHost = 16
+		t.IdleConnTimeout = defaultIdleConnTimeout
+		t.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
+		t.ExpectContinueTimeout = defaultExpectContinueTimeout
+		t.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
+		t.HTTP2 = &http.HTTP2Config{
+			SendPingTimeout:  defaultH2SendPingTimeout,
+			PingTimeout:      defaultH2PingTimeout,
+			WriteByteTimeout: defaultH2WriteByteTimeout,
+		}
+		imageTransport = t
+	})
+	return imageTransport
+}
+
+func defaultHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: sharedImageTransport(),
+		Timeout:   DefaultRequestTimeout,
+	}
+}
+
+func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 var (
 	ErrPromptRequired        = errors.New("image prompt is required")
@@ -90,13 +173,13 @@ type ImageRegion struct {
 
 type Service struct{ httpClient *http.Client }
 
-func NewService() *Service { return &Service{httpClient: &http.Client{}} }
+func NewService() *Service { return &Service{httpClient: defaultHTTPClient()} }
 
 func (s *Service) client() *http.Client {
 	if s != nil && s.httpClient != nil {
 		return s.httpClient
 	}
-	return &http.Client{}
+	return defaultHTTPClient()
 }
 
 func (s *Service) Generate(ctx context.Context, cfg *config.Config, req GenerateRequest) (Result, error) {
