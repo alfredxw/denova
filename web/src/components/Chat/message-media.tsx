@@ -53,22 +53,23 @@ export function ChapterIllustrationBlock({ projectId, message, onInsert }: { pro
   )
 }
 
-export function InteractiveImageBlock({ projectId, message }: { projectId: string; message: InteractiveImageMessage }) {
+export function InteractiveImageBlock({ projectId, message, onCancel }: { projectId: string; message: InteractiveImageMessage; onCancel?: () => void }) {
   return (
     <div className="flex justify-start">
       <div className="relative w-full">
-        <InteractiveImageStrip message={message} projectId={projectId} />
+        <InteractiveImageStrip message={message} projectId={projectId} onCancel={onCancel} />
         <ToolInspectorButton className="absolute right-2 top-5 bg-background/80" />
       </div>
     </div>
   )
 }
 
-export function InteractiveImageStrip({ message, projectId }: { message: InteractiveImageMessage; projectId: string }) {
+export function InteractiveImageStrip({ message, projectId, onCancel }: { message: InteractiveImageMessage; projectId: string; onCancel?: () => void }) {
   const { t } = useTranslation()
   const parsedResult = parseResult(message.role === 'assistant' ? undefined : message.result)
   const images = readInteractiveImages(message, parsedResult)
   const error = message.interactive_image_error || (parsedResult?.schema === 'interactive_image_error.v1' ? parsedResult as unknown as InteractiveImageError : undefined)
+  const errorText = error ? (error.message?.trim() || error.error?.trim() || t('chat.interactiveImage.failed')) : ''
   const status = message.interactive_image_status || (message.role === 'assistant' ? undefined : message.status)
   const [index, setIndex] = useState(Math.max(0, images.length - 1))
   const prevLenRef = useRef(images.length)
@@ -79,13 +80,29 @@ export function InteractiveImageStrip({ message, projectId }: { message: Interac
     setIndex((cur) => (images.length > prev ? images.length - 1 : Math.min(Math.max(0, images.length - 1), Math.max(0, cur))))
   }, [images.length])
 
+  const generatingRow = status === 'running' ? (
+    <div className="mt-3 flex items-center gap-2 px-1 text-xs text-[var(--nova-text-faint)]">
+      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      <span>{t('chat.interactiveImage.generating')}</span>
+      {onCancel && (
+        <button
+          type="button"
+          onClick={onCancel}
+          className="ml-1 inline-flex h-6 items-center rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface)] px-2 text-[11px] font-medium text-[var(--nova-text-muted)] transition hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]"
+        >
+          {t('common.cancel')}
+        </button>
+      )}
+    </div>
+  ) : null
+
+  const errorBanner = error ? (
+    <div className="mt-3 rounded-md border border-[var(--nova-danger-border)] bg-[var(--nova-danger-bg)] px-3 py-2 text-xs text-[var(--nova-danger)]">{errorText}</div>
+  ) : null
+
   if (!images.length) {
-    if (status === 'running') {
-      return <div className="mt-3 flex items-center gap-2 px-1 text-xs text-[var(--nova-text-faint)]"><Loader2 className="h-3.5 w-3.5 animate-spin" /><span>{t('chat.interactiveImage.generating')}</span></div>
-    }
-    if (error) {
-      return <div className="mt-3 rounded-md border border-[var(--nova-danger-border)] bg-[var(--nova-danger-bg)] px-3 py-2 text-xs text-[var(--nova-danger)]">{error.message || t('chat.interactiveImage.failed')}</div>
-    }
+    if (generatingRow) return generatingRow
+    if (errorBanner) return errorBanner
     return null
   }
 
@@ -120,6 +137,7 @@ export function InteractiveImageStrip({ message, projectId }: { message: Interac
           )}
         </div>
       </ImagePreviewDialog>
+      {generatingRow || errorBanner}
     </div>
   )
 }

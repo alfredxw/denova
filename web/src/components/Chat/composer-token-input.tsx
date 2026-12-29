@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { Fragment, forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { measureLongestLineWidth, parseCssPixels, resolveCompactTextWidth } from '@/lib/text-input-measurement'
 import { cn } from '@/lib/utils'
 
@@ -52,6 +52,7 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
   multilineMode = 'auto', inputMode, enterKeyHint, autoCapitalize, className, style,
 }, ref) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const mirrorRef = useRef<HTMLDivElement | null>(null)
   const latestValueRef = useRef(value)
   const [multiline, setMultiline] = useState(multilineMode === 'always')
   const [containerWidth, setContainerWidth] = useState(0)
@@ -70,6 +71,7 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
   }, [externalTokens, knownFiles, knownLore, knownSkills, knownStyleScenes])
 
   const prevTokensRef = useRef<Map<string, ComposerTokenSpec>>(new Map())
+  const syncedExternalKeysRef = useRef<Set<string>>(new Set())
   const emitTrigger = useCallback((text: string, pos: number) => {
     const tr = findActiveTrigger(text, pos)
     onTriggerChange?.(tr ? { kind: tr.kind, query: tr.query } : null)
@@ -88,10 +90,34 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
     emitTrigger(next, cursor ?? el?.selectionStart ?? next.length)
   }, [emitTrigger, onChange, onTokenRemove, parseOptions])
 
+  const tokenMatches = useMemo(() => findTokenMatches(value, parseOptions), [parseOptions, value])
+
   useEffect(() => {
     latestValueRef.current = value
-    prevTokensRef.current = new Map(findTokenMatches(value, parseOptions).map((m) => [m.key, { kind: m.kind, value: m.value, label: m.label }] as const))
-  }, [parseOptions, value])
+    prevTokensRef.current = new Map(tokenMatches.map((m) => [m.key, { kind: m.kind, value: m.value, label: m.label }] as const))
+  }, [tokenMatches, value])
+
+  // Sync newly added external reference tokens (file/lore/style) into the composer draft.
+  useEffect(() => {
+    const activeExternalKeys = new Set(externalTokens.map(tokenKey))
+    for (const key of syncedExternalKeysRef.current) {
+      if (!activeExternalKeys.has(key)) syncedExternalKeysRef.current.delete(key)
+    }
+    if (!externalTokens.length) return
+    const cur = latestValueRef.current
+    const existing = new Set(findTokenMatches(cur, parseOptions).map((m) => m.key))
+    const missing = externalTokens.filter((t) => {
+      const k = tokenKey(t)
+      if (!t.value.trim()) return false
+      if (existing.has(k)) { syncedExternalKeysRef.current.add(k); return false }
+      return !syncedExternalKeysRef.current.has(k)
+    })
+    if (!missing.length) return
+    for (const t of missing) syncedExternalKeysRef.current.add(tokenKey(t))
+    const suffix = missing.map((t) => `${tokenPlainText(t)} `).join('')
+    const sep = cur && !/\s$/.test(cur) ? ' ' : ''
+    commitValue(`${cur}${sep}${suffix}`, cur.length + sep.length + suffix.length)
+  }, [commitValue, externalTokens, parseOptions])
 
   const syncHeight = useCallback(() => {
     const el = textareaRef.current
@@ -104,6 +130,12 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
     el.style.height = 'auto'
     el.style.height = `${Math.min(Math.max(el.scrollHeight, minH), maxH)}px`
     el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden'
+    const mirror = mirrorRef.current
+    if (mirror) {
+      if (el.clientWidth > 0) mirror.style.width = `${el.clientWidth}px`
+      mirror.scrollTop = el.scrollTop
+      mirror.scrollLeft = el.scrollLeft
+    }
     if (multilineMode === 'always') { setMultiline(true); return }
     const text = latestValueRef.current
     if (!text) { setMultiline(false); return }
@@ -196,16 +228,63 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
     }
   }
 
+  const syncMirrorScroll = useCallback(() => {
+    const el = textareaRef.current
+    const mirror = mirrorRef.current
+    if (!el || !mirror) return
+    mirror.scrollTop = el.scrollTop
+    mirror.scrollLeft = el.scrollLeft
+  }, [])
+
+  const hasTokens = tokenMatches.length > 0
+  const highlightedSegments = useMemo(() => {
+    if (!hasTokens) return null
+    const parts: Array<{ text: string; token: boolean; key: string }> = []
+    let cursor = 0
+    for (const m of tokenMatches) {
+      if (m.from > cursor) parts.push({ text: value.slice(cursor, m.from), token: false, key: `t-${cursor}` })
+      parts.push({ text: value.slice(m.from, m.to), token: true, key: `tok-${m.from}-${m.key}` })
+      cursor = m.to
+    }
+    if (cursor < value.length) parts.push({ text: value.slice(cursor), token: false, key: `t-${cursor}` })
+    return parts
+  }, [hasTokens, tokenMatches, value])
+
   return (
-    <textarea
-      ref={textareaRef} value={value} disabled={disabled} rows={rows} placeholder={placeholder}
-      inputMode={inputMode} enterKeyHint={enterKeyHint} autoCapitalize={autoCapitalize} style={style}
-      data-nova-multiline={multiline ? 'true' : undefined} data-empty={value.length === 0 ? 'true' : undefined} data-disabled={disabled ? 'true' : undefined}
-      className={cn('w-full bg-transparent outline-none', className)}
-      onChange={(e) => commitValue(e.target.value, e.target.selectionStart)}
-      onSelect={(e) => { const el = e.currentTarget; if (el.selectionStart === el.selectionEnd) emitTrigger(latestValueRef.current, el.selectionStart); else onTriggerChange?.(null) }}
-      onKeyDown={handleKeyDown}
-    />
+    <div className="relative w-full min-w-0">
+      {hasTokens && highlightedSegments && (
+        <div
+          ref={mirrorRef}
+          aria-hidden="true"
+          style={style}
+          className={cn(
+            'nova-composer-token-mirror pointer-events-none absolute inset-y-0 left-0 w-full overflow-hidden whitespace-pre-wrap break-words bg-transparent text-[var(--nova-text)]',
+            className,
+          )}
+        >
+          {highlightedSegments.map((seg) => (
+            seg.token
+              ? <span key={seg.key} className="nova-composer-token">{seg.text}</span>
+              : <Fragment key={seg.key}>{seg.text}</Fragment>
+          ))}
+          {value.endsWith('\n') ? '\n' : ''}
+        </div>
+      )}
+      <textarea
+        ref={textareaRef} value={value} disabled={disabled} rows={rows} placeholder={placeholder}
+        inputMode={inputMode} enterKeyHint={enterKeyHint} autoCapitalize={autoCapitalize} style={style}
+        data-nova-multiline={multiline ? 'true' : undefined} data-empty={value.length === 0 ? 'true' : undefined} data-disabled={disabled ? 'true' : undefined}
+        className={cn(
+          'relative z-10 block w-full break-words bg-transparent outline-none',
+          className,
+          hasTokens && 'text-transparent caret-[var(--nova-text)] selection:bg-[color-mix(in_srgb,var(--nova-accent-blue)_26%,transparent)] selection:text-transparent',
+        )}
+        onScroll={syncMirrorScroll}
+        onChange={(e) => { commitValue(e.target.value, e.target.selectionStart); syncMirrorScroll() }}
+        onSelect={(e) => { const el = e.currentTarget; if (el.selectionStart === el.selectionEnd) emitTrigger(latestValueRef.current, el.selectionStart); else onTriggerChange?.(null) }}
+        onKeyDown={handleKeyDown}
+      />
+    </div>
   )
 })
 

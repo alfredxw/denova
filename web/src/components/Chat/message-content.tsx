@@ -1,7 +1,7 @@
-import { Children, Fragment, cloneElement, createContext, isValidElement, memo, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Children, Fragment, cloneElement, createContext, isValidElement, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { cjk } from '@streamdown/cjk'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { Streamdown, defaultRehypePlugins, type Components as StreamdownComponents, type ControlsConfig, type StreamdownTranslations } from 'streamdown'
+import { Streamdown, defaultComponents, defaultRehypePlugins, type Components as StreamdownComponents, type ControlsConfig, type StreamdownTranslations } from 'streamdown'
 import { useTranslation } from 'react-i18next'
 import { ImagePreviewDialog } from '@/components/common/ImagePreviewDialog'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -17,9 +17,11 @@ import { useAgentTraceDisplay } from './agent-trace-display'
 type StreamdownPlugins = NonNullable<React.ComponentProps<typeof Streamdown>['plugins']>
 
 const MARKDOWN_PLUGINS_PROSE: StreamdownPlugins = { cjk }
-const MATH_DELIMITER_RE = /\$\$|\$[^$\s]|\\\[|\\\(/
+// @streamdown/math disables singleDollarTextMath by default, so only match real math delimiters.
+const MATH_DELIMITER_RE = /\$\$|\\\[|\\\(/
 let cachedMathPlugins: StreamdownPlugins | null = null
 let mathPluginsPromise: Promise<StreamdownPlugins> | null = null
+let idlePreloadScheduled = false
 
 function loadMathPlugins(): Promise<StreamdownPlugins> {
   if (cachedMathPlugins) return Promise.resolve(cachedMathPlugins)
@@ -30,9 +32,23 @@ function loadMathPlugins(): Promise<StreamdownPlugins> {
     ]).then(([mathMod]) => {
       cachedMathPlugins = { cjk, math: mathMod.math }
       return cachedMathPlugins
+    }).catch((err) => {
+      mathPluginsPromise = null
+      throw err
     })
   }
   return mathPluginsPromise
+}
+
+function scheduleIdleMathPreload() {
+  if (idlePreloadScheduled || cachedMathPlugins || typeof window === 'undefined') return
+  idlePreloadScheduled = true
+  const run = () => { void loadMathPlugins().catch(() => {}) }
+  if ('requestIdleCallback' in window && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(run, { timeout: 4000 })
+  } else {
+    window.setTimeout(run, 1500)
+  }
 }
 
 const MARKDOWN_CONTROLS = { code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: true }, image: false, mermaid: false } satisfies ControlsConfig
@@ -62,14 +78,18 @@ function ChatMarkdownImageFromContext(props: ChatMarkdownImageProps) {
 const STATIC_STREAMDOWN_COMPONENTS: StreamdownComponents = {
   a: ChatMarkdownLink,
   img: ChatMarkdownImageFromContext,
-  ...Object.fromEntries(PROSE_TAGS.map((Tag) => [
-    Tag,
-    function MarkdownProseTag({ children }: { children?: ReactNode }) {
-      const { highlightDialogue, loreMatcher } = useContext(MarkdownRenderContext)
-      if (!highlightDialogue && !loreMatcher) return <Tag>{children}</Tag>
-      return <Tag>{decorateProseNodes(children, highlightDialogue, loreMatcher, loreMatcher ? new Set<string>() : undefined)}</Tag>
-    },
-  ])),
+  ...Object.fromEntries(PROSE_TAGS.map((Tag) => {
+    const DefaultTag = defaultComponents[Tag] as ComponentType<Record<string, unknown>>
+    return [
+      Tag,
+      function MarkdownProseTag(props: Record<string, unknown> & { children?: ReactNode }) {
+        const { highlightDialogue, loreMatcher } = useContext(MarkdownRenderContext)
+        if (!highlightDialogue && !loreMatcher) return <DefaultTag {...props} />
+        const decorated = decorateProseNodes(props.children, highlightDialogue, loreMatcher, loreMatcher ? new Set<string>() : undefined)
+        return <DefaultTag {...props}>{decorated}</DefaultTag>
+      },
+    ]
+  })),
 } as StreamdownComponents
 
 interface ChatMarkdownImageProps { src?: string; alt?: string; title?: string; projectId?: string }
@@ -122,12 +142,19 @@ export const MarkdownContent = memo(function MarkdownContent({ content, highligh
     copyTableAsTsv: t('chat.markdown.copyTableAsTsv'), exitFullscreen: t('chat.markdown.exitFullscreen'), viewFullscreen: t('chat.markdown.viewFullscreen'),
   }), [t])
 
+  // Keep Streamdown in streaming mode once a message has streamed during this mount so
+  // completion does not unmount/remount the DOM tree, flash images/code, or drop selection.
+  const everStreamedRef = useRef(streaming)
+  if (streaming) everStreamedRef.current = true
+  const mode = everStreamedRef.current ? 'streaming' : 'static'
+
   const hasMath = MATH_DELIMITER_RE.test(content)
   const [mathPlugins, setMathPlugins] = useState<StreamdownPlugins | null>(() => cachedMathPlugins)
   useEffect(() => {
+    scheduleIdleMathPreload()
     if (!hasMath || mathPlugins) return
     let active = true
-    void loadMathPlugins().then((loaded) => { if (active) setMathPlugins(loaded) })
+    void loadMathPlugins().then((loaded) => { if (active) setMathPlugins(loaded) }).catch(() => {})
     return () => { active = false }
   }, [hasMath, mathPlugins])
   const plugins = hasMath && mathPlugins ? mathPlugins : MARKDOWN_PLUGINS_PROSE
@@ -135,8 +162,8 @@ export const MarkdownContent = memo(function MarkdownContent({ content, highligh
   return (
     <MarkdownRenderContext.Provider value={renderContext}>
       <Streamdown
-        animated={streaming && animateWords} className="nova-streamdown min-w-0 space-y-2"
-        components={STATIC_STREAMDOWN_COMPONENTS} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode={streaming ? 'streaming' : 'static'}
+        animated={everStreamedRef.current && animateWords} className="nova-streamdown min-w-0 space-y-2"
+        components={STATIC_STREAMDOWN_COMPONENTS} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode={mode}
         plugins={plugins} rehypePlugins={MARKDOWN_REHYPE} tableMaxHeight={0} translations={translations}
       >
         {content}

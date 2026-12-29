@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo } from 'react'
+import { useLayoutEffect, useMemo, useRef } from 'react'
 import { AlertTriangle, CheckCircle2, FileText, Loader2, PanelRightOpen, Square } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
@@ -54,12 +54,22 @@ export function ToolStatusIcon({ status, warning = false }: { status?: ChatMessa
 
 function StreamingToolInput({ rawInput, streamKey, streaming = true }: { rawInput: string; streamKey: string; streaming?: boolean }) {
   const scrollLock = useBottomScrollLock<HTMLPreElement>({ enabled: streaming, resetKey: `${streamKey}:tool-input-stream`, contentKey: rawInput.length })
+  const lastFormattedRef = useRef<{ at: number; len: number; text: string }>({ at: 0, len: 0, text: '' })
   const displayInput = useMemo(() => {
-    // Avoid full partial-JSON repair and pretty-printing on large streaming payloads every 80ms.
-    if (streaming && rawInput.length > 4096) return rawInput
+    const now = Date.now()
+    // Keep large streaming payloads smoothly formatted by throttling re-parses instead of snapping to raw unformatted JSON at 4KB.
+    if (streaming && rawInput.length > 4096) {
+      if (rawInput.length > 65536) return rawInput
+      const prev = lastFormattedRef.current
+      if (prev.text && rawInput.length >= prev.len && now - prev.at < 200) return prev.text
+    }
     const parsed = parsePartialJson(rawInput)
-    if (parsed === undefined) return rawInput
-    try { return JSON.stringify(parsed, null, 2) ?? rawInput } catch { return rawInput }
+    let formatted = rawInput
+    if (parsed !== undefined) {
+      try { formatted = JSON.stringify(parsed, null, 2) ?? rawInput } catch { formatted = rawInput }
+    }
+    lastFormattedRef.current = { at: now, len: rawInput.length, text: formatted }
+    return formatted
   }, [rawInput, streaming])
 
   return (
@@ -206,28 +216,32 @@ export function ToolResultBlock({ content }: { content: string }) {
 
   return (
     <div className="flex justify-start">
-      <div className="nova-tool-surface w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-sm">
+      <Collapsible open={expanded} onOpenChange={canExpand ? setExpanded : undefined} className="nova-tool-surface w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-sm">
         <div className="flex min-w-0 items-center transition-colors hover:bg-[var(--nova-hover)]">
-          <button type="button" className="flex min-w-0 flex-1 items-start gap-3 px-3 py-2.5 text-left enabled:cursor-pointer" disabled={!canExpand} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-            <span className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border ${tone}`}>
-              {severity === 'error' ? <span className="text-xs font-semibold">!</span> : severity === 'warning' ? <AlertTriangle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-            </span>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-[var(--nova-text)]">{t(titleKey)}</span>
-                <span className={`rounded-full border px-2 py-0.5 text-[11px] ${tone}`}>{severity}</span>
+          <CollapsibleTrigger asChild>
+            <button type="button" className="flex min-w-0 flex-1 items-start gap-3 px-3 py-2.5 text-left enabled:cursor-pointer" disabled={!canExpand} aria-expanded={expanded}>
+              <span className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md border ${tone}`}>
+                {severity === 'error' ? <span className="text-xs font-semibold">!</span> : severity === 'warning' ? <AlertTriangle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-[var(--nova-text)]">{t(titleKey)}</span>
+                  <span className={`rounded-full border px-2 py-0.5 text-[11px] ${tone}`}>{severity}</span>
+                </div>
+                <div className="mt-1 flex min-w-0 items-center gap-2 text-[var(--nova-text-faint)]">
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
+                  <span className="truncate">{preview || t('chat.tool.noReturn')}</span>
+                  {canExpand && <span className="shrink-0 rounded border border-transparent px-1.5 py-0.5 text-[var(--nova-text-muted)] transition hover:border-[var(--nova-border)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]">{expanded ? t('chat.tool.collapse') : t('chat.tool.expand')}</span>}
+                </div>
               </div>
-              <div className="mt-1 flex min-w-0 items-center gap-2 text-[var(--nova-text-faint)]">
-                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
-                <span className="truncate">{preview || t('chat.tool.noReturn')}</span>
-                {canExpand && <span className="shrink-0 rounded border border-transparent px-1.5 py-0.5 text-[var(--nova-text-muted)] transition hover:border-[var(--nova-border)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]">{expanded ? t('chat.tool.collapse') : t('chat.tool.expand')}</span>}
-              </div>
-            </div>
-          </button>
+            </button>
+          </CollapsibleTrigger>
           {expanded && <ToolInspectorButton className="mr-2" />}
         </div>
-        {expanded && <pre className="nova-tool-surface m-0 min-w-0 max-w-full max-h-56 overflow-x-hidden overflow-y-auto whitespace-pre-wrap border-t border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-2.5 font-mono text-[11px] leading-relaxed text-[var(--nova-text-muted)] [overflow-wrap:anywhere]">{content}</pre>}
-      </div>
+        <CollapsibleContent className="nova-tool-content outline-none">
+          <pre className="nova-tool-surface m-0 min-w-0 max-w-full max-h-56 overflow-x-hidden overflow-y-auto whitespace-pre-wrap border-t border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-2.5 font-mono text-[11px] leading-relaxed text-[var(--nova-text-muted)] [overflow-wrap:anywhere]">{content}</pre>
+        </CollapsibleContent>
+      </Collapsible>
     </div>
   )
 }
@@ -315,8 +329,9 @@ function extractToolArgString(args: string, fields: readonly string[]) {
     toolArgFieldRegexCache.set(key, re)
   }
   if (args.length > 1024 && args.trimEnd().at(-1) !== '}') {
-    const head = args.slice(0, 1024)
-    const m = head.match(re)
+    // Check head first, then tail so keys streamed after a large content field still appear in the header.
+    const headMatch = args.slice(0, 1024).match(re)
+    const m = headMatch ?? (args.length > 2048 ? args.slice(-2048).match(re) : args.match(re))
     if (m) {
       try { return JSON.parse(`"${m[1]}"`) as string } catch { return m[1] }
     }

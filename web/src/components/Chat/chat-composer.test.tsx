@@ -44,6 +44,23 @@ describe('ComposerTokenInput', () => {
     expect(onTrigger).toHaveBeenLastCalledWith({ kind: 'slash', query: 'out' })
     act(() => ref.current!.replaceActiveTriggerWithToken({ kind: 'skill', value: 'outline' }))
     expect(ref.current!.getValue()).toBe('/outline ')
+
+    // External reference tokens sync into the composer and render highlighted mirror spans.
+    function ExternalTokenBox({ files }: { files: string[] }) {
+      const [value, setValue] = useState('')
+      return (
+        <ComposerTokenInput
+          ref={ref}
+          value={value}
+          onChange={setValue}
+          knownFiles={files}
+          externalTokens={files.map((f) => ({ kind: 'file' as const, value: f }))}
+        />
+      )
+    }
+    const { container: extContainer } = render(<ExternalTokenBox files={['chapters/ch01.md']} />)
+    expect(ref.current!.getValue()).toBe('@chapters/ch01.md ')
+    expect(extContainer.querySelector('.nova-composer-token')).toHaveTextContent('@chapters/ch01.md')
   })
 })
 

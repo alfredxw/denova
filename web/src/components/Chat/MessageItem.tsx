@@ -29,6 +29,7 @@ interface MessageItemProps {
   onInsertIllustration?: (illustration: ChapterIllustration) => void
   onReadAloud?: (message: ChatMessage) => void
   onGenerateInteractiveImage?: (message: ChatMessage) => void
+  onCancelInteractiveImage?: (message: ChatMessage) => void
   generatingInteractiveImageTurnId?: string
   activeSubAgentSessionKey?: string
   subAgentPresentation?: 'card' | 'content'
@@ -51,7 +52,7 @@ export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
 function MessageItemContent({
   projectId = '', message, assistantPresentation = 'message', highlightDialogue = false, messageStyle,
   onEdit, onEditAssistantReply, onCreateBranch, onRegenerate, onSwitchVersion, onOpenSubAgentSession,
-  onInsertIllustration, onReadAloud, onGenerateInteractiveImage, generatingInteractiveImageTurnId,
+  onInsertIllustration, onReadAloud, onGenerateInteractiveImage, onCancelInteractiveImage, generatingInteractiveImageTurnId,
   activeSubAgentSessionKey, subAgentPresentation = 'card', onApprovePlan, onContinuePlan, onExitPlanMode,
   onInteractiveCardLayoutChange, onResolveAsk,
 }: MessageItemProps) {
@@ -98,7 +99,7 @@ function MessageItemContent({
                   ? <StreamingPlaceholder />
                   : <MarkdownContent content={displayContent} highlightDialogue={highlightDialogue} projectId={projectId} streaming={message.streaming === true} />}
               </div>
-              <InteractiveImageStrip message={message} projectId={projectId} />
+              <InteractiveImageStrip message={message} projectId={projectId} onCancel={onCancelInteractiveImage ? () => onCancelInteractiveImage(message) : undefined} />
               {assistantPresentation === 'message' && (
                 <MessageInlineMeta
                   projectId={projectId} message={message} content={content} align="left" reserveSpace={reserveMetaSpace}
@@ -127,12 +128,12 @@ function MessageItemContent({
       )
       if (message.streaming === true) return renderGenericTool()
       if (message.status !== 'running' && message.status !== 'cancelled' && toolResultRenderer(message) === 'interactive_media') {
-        return <InteractiveImageBlock message={message} projectId={projectId} />
+        return <InteractiveImageBlock message={message} projectId={projectId} onCancel={onCancelInteractiveImage ? () => onCancelInteractiveImage(message) : undefined} />
       }
       const renderer = toolCallRenderer(message)
       switch (renderer) {
         case 'interactive_media':
-          return message.status === 'cancelled' ? renderGenericTool() : <InteractiveImageBlock message={message} projectId={projectId} />
+          return message.status === 'cancelled' ? renderGenericTool() : <InteractiveImageBlock message={message} projectId={projectId} onCancel={onCancelInteractiveImage ? () => onCancelInteractiveImage(message) : undefined} />
         case 'image':
           return message.illustration ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} /> : renderGenericTool()
         case 'todo':
@@ -159,7 +160,7 @@ function MessageItemContent({
       const renderer = toolResultRenderer(message)
       switch (renderer) {
         case 'interactive_media':
-          return <InteractiveImageBlock message={message} projectId={projectId} />
+          return <InteractiveImageBlock message={message} projectId={projectId} onCancel={onCancelInteractiveImage ? () => onCancelInteractiveImage(message) : undefined} />
         case 'image':
           return message.illustration ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} /> : <ToolResultBlock content={content} />
         case 'generic':

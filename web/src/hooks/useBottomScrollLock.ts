@@ -39,11 +39,14 @@ export function useBottomScrollLock<T extends HTMLElement>({ enabled = true, res
   useLayoutEffect(() => { schedule() }, [contentKey, schedule])
   useEffect(() => {
     const el = ref.current
-    if (!enabled || !el) return
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
-    ro?.observe(el)
-    return () => { ro?.disconnect() }
-  }, [enabled, schedule])
+    if (!enabled || !el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(schedule)
+    ro.observe(el)
+    // Observe the inner content wrapper as well so growth after hitting max-h-* still pins to bottom.
+    const inner = el.firstElementChild
+    if (inner) ro.observe(inner)
+    return () => { ro.disconnect() }
+  }, [contentKey, enabled, schedule])
   useEffect(() => cancel, [cancel])
 
   return { ref, onScroll, onWheel, onKeyDown, lockToBottom, unlockFromBottom, isLockedToBottom: () => lockedRef.current }

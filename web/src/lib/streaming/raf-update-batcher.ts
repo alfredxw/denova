@@ -2,7 +2,7 @@ export type RafStateUpdate<T> = (current: T) => T
 export interface RafUpdateBatcher<T> { enqueue: (update: RafStateUpdate<T>) => void; flush: () => void; discard: () => void }
 export interface RafUpdateBatcherOptions { minIntervalMs?: number }
 
-export const STREAMING_RENDER_INTERVAL_MS = 80
+export const STREAMING_RENDER_INTERVAL_MS = 32
 
 /** Coalesces ordered state updates and commits them on a render-budgeted animation frame. */
 export function createRafUpdateBatcher<T>(commit: (update: RafStateUpdate<T>) => void, options: RafUpdateBatcherOptions = {}): RafUpdateBatcher<T> {

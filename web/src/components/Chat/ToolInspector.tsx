@@ -18,17 +18,20 @@ export function ToolInspectorHost({ children, projectId = '', resolveMessage, re
   children: ReactNode; projectId?: string; resolveMessage?: (m: InspectableToolMessage) => InspectableToolMessage | undefined; restoreFocus?: () => HTMLElement | null
 }) {
   const [selected, setSelected] = useState<InspectableToolMessage | null>(null)
+  const lastMessageRef = useRef<InspectableToolMessage | null>(null)
   const triggerRef = useRef<HTMLElement | null>(null)
   const open = useCallback<OpenInspector>((message, trigger) => { triggerRef.current = trigger; setSelected(message) }, [])
-  const message = selected && (resolveMessage?.(selected) || selected)
+  const resolved = selected && (resolveMessage?.(selected) || selected)
+  if (resolved) lastMessageRef.current = resolved
+  const dialogMessage = resolved || lastMessageRef.current
   return (
     <InspectorHostContext.Provider value={open}>
       <Dialog open={!!selected} onOpenChange={(isOpen) => { if (!isOpen) setSelected(null) }}>
         {children}
-        {message && (
+        {dialogMessage && (
           <Suspense fallback={null}>
             <ToolInspectorDialog
-              message={message} projectId={projectId}
+              message={dialogMessage} projectId={projectId}
               onCloseAutoFocus={(e) => { e.preventDefault(); (triggerRef.current?.isConnected ? triggerRef.current : restoreFocus?.())?.focus({ preventScroll: true }) }}
             />
           </Suspense>

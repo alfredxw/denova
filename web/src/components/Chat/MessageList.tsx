@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type UIEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent, type UIEvent } from 'react'
 import { ChevronDown } from 'lucide-react'
+import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { Virtuoso, type Components, type ContextProp, type ListItem } from 'react-virtuoso'
 import { LoadingState } from '@/components/common/LoadingState'
 import { Button } from '@/components/ui/button'
+import { novaEase } from '@/features/motion/motion-tokens'
 import {
   agentViewAskInteraction,
   agentViewContent,
@@ -24,7 +26,7 @@ import { AgentChatListRow, buildAgentChatListItems, chatListItemNavigationAnchor
 import { AttachmentPreviewScopeProvider } from './ComposerAttachments'
 import { ToolInspectorHost, type InspectableToolMessage } from './ToolInspector'
 import { VirtualizedMessageState } from './VirtualizedMessageState'
-import { VIRTUOSO_BOTTOM_THRESHOLD, useVirtuosoBottomLock, type ScrollElementBottomIntoViewOptions } from './useVirtuosoBottomLock'
+import { VIRTUOSO_BOTTOM_THRESHOLD, useVirtuosoBottomLock, type AfterContentAnchorMode, type ScrollElementBottomIntoViewOptions } from './useVirtuosoBottomLock'
 
 export interface AgentMessageListProjection {
   views: AgentMessageView[]
@@ -84,7 +86,7 @@ interface MessageListVirtuosoContext {
   beforeContent?: ReactNode
   afterContent?: ReactNode
   afterContentKey?: string
-  onAfterContentInteractionStart: () => void
+  onAfterContentInteractionStart: (mode?: AfterContentAnchorMode, stickyRoot?: HTMLElement | null) => void
   onAfterContentInteraction: () => void
   onAfterContentInteractionReset: () => void
   onAfterContentLayoutStabilized: () => void
@@ -116,6 +118,7 @@ function MessageListContent(props: MessageListProps) {
     onOpenSubAgentSession, turnScrollRequest, onVisibleTurnAnchorChange,
   } = props
   const { t } = useTranslation()
+  const reducedMotion = useReducedMotionConfig()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const renderedItemsRef = useRef<ListItem<AgentChatListItem>[]>([])
   const lastVisibleTurnAnchorRef = useRef('')
@@ -123,6 +126,11 @@ function MessageListContent(props: MessageListProps) {
   const previousViews = useRef<AgentMessageView[]>([])
   const previousListItems = useRef<AgentChatListItem[]>([])
   const previousTimings = useRef<Map<string, AgentExecutionTiming>>(new Map())
+  const settledRowKeysRef = useRef<{ resetKey: string; initialized: boolean; keys: Set<string> }>({
+    resetKey: scrollResetKey || 'default',
+    initialized: false,
+    keys: new Set(),
+  })
   const views = useMemo(() => (previousViews.current = shareAgentMessageViews(previousViews.current, projection?.views ?? buildAgentMessageViews(messages))), [messages, projection?.views])
   const viewsRef = useRef(views); viewsRef.current = views
   const [disclosures, setDisclosures] = useState<Record<string, boolean>>({})
@@ -223,6 +231,7 @@ function MessageListContent(props: MessageListProps) {
   }, [firstItemIndex, listItems, onVisibleTurnAnchorChange, resolveMessageScroller])
 
   const earlierRequest = useRef(false)
+  const historyAnchorFrameRef = useRef<number | null>(null)
   const historyScrollAnchor = useRef<{ key: string; firstKey?: string; offset: number } | null>(null)
   const captureHistoryAnchor = useCallback((scroller: HTMLElement | null) => {
     if (!scroller || (historyScrollAnchor.current && historyScrollAnchor.current.firstKey !== listItems[0]?.key)) return
@@ -233,6 +242,39 @@ function MessageListContent(props: MessageListProps) {
     })
     if (row) historyScrollAnchor.current = { key: row.dataset.novaChatRowKey!, firstKey: listItems[0]?.key || '', offset: (row.parentElement || row).getBoundingClientRect().top - viewport.top }
   }, [listItems])
+
+  // Record initially loaded & prepended historical rows so only newly appended live rows and expanded trace rows animate in.
+  const settledState = settledRowKeysRef.current
+  if (settledState.resetKey !== initialPositionKey) {
+    settledState.resetKey = initialPositionKey
+    settledState.initialized = false
+    settledState.keys = new Set()
+  }
+  if (!settledState.initialized && listItems.length > 0) {
+    for (const item of listItems) settledState.keys.add(item.key)
+    settledState.initialized = true
+  } else if (historyScrollAnchor.current && historyScrollAnchor.current.firstKey && historyScrollAnchor.current.firstKey !== listItems[0]?.key) {
+    const anchorIdx = listItems.findIndex((item) => item.key === historyScrollAnchor.current!.firstKey)
+    if (anchorIdx > 0) {
+      for (let idx = 0; idx < anchorIdx; idx += 1) settledState.keys.add(listItems[idx].key)
+    }
+  }
+
+  // Observe tail row height growth (images, KaTeX, code blocks) during live auto-follow.
+  const streamingRowObserverRef = useRef<ResizeObserver | null>(null)
+  const streamingRowRef = useCallback((el: HTMLDivElement | null) => {
+    streamingRowObserverRef.current?.disconnect()
+    streamingRowObserverRef.current = null
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => scrollLock.syncStreamingTailLayout())
+    observer.observe(el)
+    streamingRowObserverRef.current = observer
+  }, [scrollLock.syncStreamingTailLayout])
+  useEffect(() => () => {
+    streamingRowObserverRef.current?.disconnect()
+    streamingRowObserverRef.current = null
+    if (historyAnchorFrameRef.current !== null) { cancelAnimationFrame(historyAnchorFrameRef.current); historyAnchorFrameRef.current = null }
+  }, [])
 
   const handleItemsRendered = useCallback((items: ListItem<AgentChatListItem>[]) => {
     renderedItemsRef.current = items
@@ -258,6 +300,13 @@ function MessageListContent(props: MessageListProps) {
   const handleMessageScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     scrollLock.onScroll(e)
     notifyVisibleTurnAnchor(renderedItemsRef.current, e.currentTarget.scrollTop)
+    if (earlierRequest.current && historyAnchorFrameRef.current === null && typeof requestAnimationFrame === 'function') {
+      const scroller = e.currentTarget
+      historyAnchorFrameRef.current = requestAnimationFrame(() => {
+        historyAnchorFrameRef.current = null
+        if (earlierRequest.current) captureHistoryAnchor(scroller)
+      })
+    }
     const shouldLoadEarlier = autoLoadEarlierMessages && initialPositionReady && e.currentTarget.scrollTop < 240 && hasEarlierMessages && !isLoadingEarlierMessages && !earlierRequest.current && onLoadEarlierMessages
     if (shouldLoadEarlier) {
       captureHistoryAnchor(e.currentTarget)
@@ -279,7 +328,6 @@ function MessageListContent(props: MessageListProps) {
   actionsRef.current = { ...props, onInteractiveCardLayoutChange: anchorLatestInteractiveCardBottom }
   const listItemsRef = useRef(listItems); listItemsRef.current = listItems
   const firstItemIndexRef = useRef(firstItemIndex); firstItemIndexRef.current = firstItemIndex
-  const executionTimingsRef = useRef(executionTimings); executionTimingsRef.current = executionTimings
   const hasEditMessage = Boolean(props.onEditMessage)
   const hasEditAssistantReply = Boolean(props.onEditAssistantReply)
   const hasCreateBranch = Boolean(props.onCreateBranch)
@@ -289,6 +337,7 @@ function MessageListContent(props: MessageListProps) {
   const hasInsertIllustration = Boolean(props.onInsertIllustration)
   const hasReadAloud = Boolean(props.onReadAloud)
   const hasGenerateInteractiveImage = Boolean(props.onGenerateInteractiveImage)
+  const hasCancelInteractiveImage = Boolean(props.onCancelInteractiveImage)
   const hasApprovePlan = Boolean(props.onApprovePlan)
   const hasContinuePlan = Boolean(props.onContinuePlan)
   const hasExitPlanMode = Boolean(props.onExitPlanMode)
@@ -302,30 +351,37 @@ function MessageListContent(props: MessageListProps) {
     const nextItem = items[localIdx + 1]
     const isLast = !nextItem
     const continuesTrace = resolvedItem.kind === 'message' && isAgentTraceView(resolvedItem.view) && nextItem?.kind === 'message' && isAgentTraceView(nextItem.view)
-    const timing = resolvedItem.kind === 'process' && resolvedItem.showTiming ? executionTimingsRef.current.get(resolvedItem.runId) : undefined
+    const timing = resolvedItem.kind === 'process' && resolvedItem.showTiming ? executionTimings.get(resolvedItem.runId) : undefined
+    const canMutate = resolvedItem.kind === 'message' ? (!isStreaming && props.canMutateMessage?.(resolvedItem.view) !== false) : undefined
+    const animateEnter = resolvedItem.kind !== 'empty'
+      && resolvedItem.kind !== 'attachment'
+      && !settledRowKeysRef.current.keys.has(resolvedItem.key)
+      && !(isLast && isStreaming && resolvedItem.kind === 'message' && resolvedItem.view.streaming)
     return (
       <AgentChatListRow
         projectId={projectId} item={resolvedItem} isLast={isLast} continuesTrace={continuesTrace} timing={timing}
+        canMutate={canMutate} animateEnter={animateEnter}
         animateAttachment={resolvedItem.kind === 'attachment' && liveRunIDs.current.has(resolvedItem.runId)}
         contentClassName={contentClassName}
         isStreaming={isStreaming} tailFollowActive={tailFollowActive} onProcessExpandedChange={onProcessExpandedChange}
         subAgentPresentation={subAgentPresentation} highlightDialogue={highlightDialogue} messageStyle={messageStyle}
+        streamingRowRef={tailFollowActive ? streamingRowRef : undefined}
         syncStreamingTailLayout={tailFollowActive ? scrollLock.syncStreamingTailLayout : undefined}
         actionsRef={actionsRef} activeSubAgentSessionKey={props.activeSubAgentSessionKey}
         generatingInteractiveImageTurnId={props.generatingInteractiveImageTurnId}
         hasEditMessage={hasEditMessage} hasEditAssistantReply={hasEditAssistantReply} hasCreateBranch={hasCreateBranch}
         hasRegenerateMessage={hasRegenerateMessage} hasSwitchMessageVersion={hasSwitchMessageVersion}
         hasOpenSubAgentSession={hasOpenSubAgentSession} hasInsertIllustration={hasInsertIllustration} hasReadAloud={hasReadAloud}
-        hasGenerateInteractiveImage={hasGenerateInteractiveImage} hasApprovePlan={hasApprovePlan} hasContinuePlan={hasContinuePlan}
+        hasGenerateInteractiveImage={hasGenerateInteractiveImage} hasCancelInteractiveImage={hasCancelInteractiveImage} hasApprovePlan={hasApprovePlan} hasContinuePlan={hasContinuePlan}
         hasExitPlanMode={hasExitPlanMode} hasResolveAsk={hasResolveAsk} hasInteractiveCardLayoutChange
       />
     )
   }, [
-    contentClassName, hasApprovePlan, hasContinuePlan, hasCreateBranch, hasEditAssistantReply, hasEditMessage,
+    contentClassName, executionTimings, hasApprovePlan, hasCancelInteractiveImage, hasContinuePlan, hasCreateBranch, hasEditAssistantReply, hasEditMessage,
     hasExitPlanMode, hasGenerateInteractiveImage, hasInsertIllustration, hasOpenSubAgentSession, hasReadAloud,
     hasRegenerateMessage, hasResolveAsk, hasSwitchMessageVersion, highlightDialogue, isStreaming, messageStyle,
-    onProcessExpandedChange, projectId, props.activeSubAgentSessionKey, props.generatingInteractiveImageTurnId,
-    scrollLock.syncStreamingTailLayout, subAgentPresentation, tailFollowActive,
+    onProcessExpandedChange, projectId, props.activeSubAgentSessionKey, props.canMutateMessage, props.generatingInteractiveImageTurnId,
+    scrollLock.syncStreamingTailLayout, streamingRowRef, subAgentPresentation, tailFollowActive,
   ])
 
   useLayoutEffect(() => {
@@ -372,17 +428,24 @@ function MessageListContent(props: MessageListProps) {
             aria-busy={!initialPositionReady} aria-hidden={!initialPositionReady || undefined} aria-label={t('common.messages', { count: views.length })}
           />
           {!initialPositionReady && <LoadingState label={t('common.loading')} variant="panel" layout="conversation" className="pointer-events-none absolute inset-0 min-h-0 bg-[var(--nova-bg)]" />}
-          {scrollLock.isAwayFromBottom && (
-            <button
-              type="button" data-nova-scroll-to-bottom aria-label={t('chat.action.scrollToBottom')}
-              onPointerDown={(e) => { if (e.button === 0) { e.preventDefault(); scrollLock.scrollToBottom() } }}
-              onClick={(e) => { if (e.detail === 0) scrollLock.scrollToBottom() }}
-              className="absolute z-30 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface)]/95 text-[var(--nova-text-faint)] opacity-85 shadow-[0_10px_24px_rgba(0,0,0,0.16)] transition-[background-color,color,opacity] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-ring)]"
-              style={{ bottom: typeof bottomPaddingPx === 'number' ? Math.max(24, bottomPaddingPx + 12) : 24, right: 24 }}
-            >
-              <ChevronDown className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <AnimatePresence>
+            {scrollLock.isAwayFromBottom && (
+              <motion.button
+                key="scroll-to-bottom"
+                type="button" data-nova-scroll-to-bottom aria-label={t('chat.action.scrollToBottom')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.94 }}
+                transition={{ duration: reducedMotion ? 0.08 : 0.16, ease: novaEase }}
+                onPointerDown={(e) => { if (e.button === 0) { e.preventDefault(); scrollLock.scrollToBottom('smooth') } }}
+                onClick={(e) => { if (e.detail === 0) scrollLock.scrollToBottom('smooth') }}
+                className="absolute z-30 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface)]/85 text-[var(--nova-text-faint)] shadow-[0_10px_24px_rgba(0,0,0,0.16)] backdrop-blur-xl transition-[background-color,color,border-color,transform] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-ring)]"
+                style={{ bottom: typeof bottomPaddingPx === 'number' ? Math.max(24, bottomPaddingPx + 12) : 24, right: 24 }}
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </motion.button>
+            )}
+          </AnimatePresence>
         </div>
       </AttachmentPreviewScopeProvider>
     </ToolInspectorHost>
@@ -434,7 +497,7 @@ function MessageListFooter({ context }: ContextProp<MessageListVirtuosoContext>)
 }
 
 export function StableAfterContentBoundary({ children, className, resetKey, onInteractionStart, onInteraction, onInteractionReset, onLayoutStabilized }: {
-  children: ReactNode; className: string; resetKey?: string; onInteractionStart: () => void; onInteraction: () => void; onInteractionReset: () => void; onLayoutStabilized: () => void
+  children: ReactNode; className: string; resetKey?: string; onInteractionStart: (mode?: AfterContentAnchorMode, stickyRoot?: HTMLElement | null) => void; onInteraction: () => void; onInteractionReset: () => void; onLayoutStabilized: () => void
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null)
   useLayoutEffect(() => {
@@ -446,7 +509,16 @@ export function StableAfterContentBoundary({ children, className, resetKey, onIn
     resizeObserver.observe(content)
     return () => resizeObserver.disconnect()
   }, [onInteractionReset, onLayoutStabilized, resetKey])
-  return <div ref={contentRef} data-nova-chat-after-content className={className} onPointerDownCapture={onInteractionStart} onKeyDownCapture={onInteractionStart} onClickCapture={onInteraction}>{children}</div>
+  const handleInteractionStart = (event: SyntheticEvent) => {
+    const target = event.target instanceof Element ? event.target : null
+    const positionAnchor = target?.closest<HTMLElement>('[data-nova-after-content-anchor="position"]')
+    if (positionAnchor) {
+      onInteractionStart('position', positionAnchor.closest<HTMLElement>('[data-nova-after-content-sticky-root]') ?? contentRef.current)
+      return
+    }
+    onInteractionStart('auto')
+  }
+  return <div ref={contentRef} data-nova-chat-after-content className={className} onPointerDownCapture={handleInteractionStart} onKeyDownCapture={handleInteractionStart} onClickCapture={onInteraction}>{children}</div>
 }
 
 function scheduleChatRowBottomAnchor(resolveContainer: () => HTMLElement | null, rowKey: string, bottomInsetPx: number, anchor: (el: HTMLElement, options?: ScrollElementBottomIntoViewOptions) => void) {

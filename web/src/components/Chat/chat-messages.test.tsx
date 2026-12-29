@@ -72,6 +72,23 @@ describe('MessageItem streaming Markdown & thinking', () => {
     expect(screen.queryByTitle(/下载|download/i)).not.toBeInTheDocument()
   })
 
+  it('preserves Streamdown blockquote/heading styling and DOM node identity across streaming completion', () => {
+    const markdown = '#### 小节标题\n\n> 引用段落\n\n![封面](assets/illustrations/cover.png)'
+    const { container, rerender } = render(<MessageItem projectId="project-live" message={{ role: 'assistant', content: markdown, streaming: true }} />)
+    const blockquote = container.querySelector('[data-streamdown="blockquote"]')
+    const h4 = container.querySelector('[data-streamdown="heading-4"]')
+    const img = container.querySelector('img[alt="封面"]')
+    expect(blockquote).toBeInTheDocument()
+    expect(h4).toBeInTheDocument()
+    expect(img).toBeInTheDocument()
+
+    // Completing streaming must not tear down and remount the narrative DOM tree.
+    rerender(<MessageItem projectId="project-live" message={{ role: 'assistant', content: markdown, streaming: false }} />)
+    expect(container.querySelector('[data-streamdown="blockquote"]')).toBe(blockquote)
+    expect(container.querySelector('[data-streamdown="heading-4"]')).toBe(h4)
+    expect(container.querySelector('img[alt="封面"]')).toBe(img)
+  })
+
   it('renders streaming thinking as Markdown and respects motion intensity', async () => {
     const content = '**正在分析。**\n\n$$\nx^2 + y^2 = z^2\n$$\n\n![分析图](assets/image/generated/analysis.png)'
     const { container, rerender } = render(<NovaMotionProvider intensity="system"><MessageItem projectId="project-thinking" message={{ role: 'thinking', content, streaming: true }} /></NovaMotionProvider>)
@@ -249,17 +266,57 @@ describe('useVirtuosoBottomLock, StableAfterContentBoundary & AskInteractionCard
     Object.defineProperty(s2, 'scrollHeight', { value: 1600, configurable: true })
     act(() => r2.current.restoreAfterContentScrollPosition())
     expect(s2.scrollTop).toBe(400)
+
+    // Position-anchored footer controls (e.g. entity tabs) must keep scrollTop
+    // instead of pulling the viewport to the bottom when height grows.
+    const s3 = makeScroller(1000, 500)
+    const { result: r3 } = renderHook(() => useVirtuosoBottomLock({ itemCount: 3, autoFollowEnabled: false, resolveScroller: () => s3 }))
+    act(() => r3.current.beginAfterContentInteraction('position'))
+    Object.defineProperty(s3, 'scrollHeight', { value: 1400, configurable: true })
+    act(() => r3.current.restoreAfterContentScrollPosition())
+    expect(s3.scrollTop).toBe(500)
+    act(() => r3.current.onWheel({ deltaY: 120 } as WheelEvent<HTMLDivElement>))
+    s3.scrollTop = 650
+    Object.defineProperty(s3, 'scrollHeight', { value: 1500, configurable: true })
+    act(() => r3.current.restoreAfterContentScrollPosition())
+    expect(s3.scrollTop).toBe(650)
+
+    // Mouse text-selection drags must not release bottom-lock or after-content anchoring.
+    const s4 = makeScroller(1000, 500)
+    const { result: r4 } = renderHook(() => useVirtuosoBottomLock({ itemCount: 3, autoFollowEnabled: false, resolveScroller: () => s4 }))
+    act(() => r4.current.beginAfterContentInteraction('position'))
+    act(() => {
+      r4.current.onPointerDown({ clientY: 200, pointerType: 'mouse', target: document.createElement('p'), currentTarget: s4 } as unknown as PointerEvent<HTMLDivElement>)
+      r4.current.onPointerMove({ clientY: 240, pointerType: 'mouse' } as PointerEvent<HTMLDivElement>)
+    })
+    Object.defineProperty(s4, 'scrollHeight', { value: 1400, configurable: true })
+    act(() => r4.current.restoreAfterContentScrollPosition())
+    expect(s4.scrollTop).toBe(500)
   })
 
-  it('notifies layout stabilization on after-content resize without retaining obsolete reserve', () => {
+  it('notifies layout stabilization on after-content resize and routes position-anchored interactions', () => {
     let notifyResize = () => {}
     vi.stubGlobal('ResizeObserver', class { constructor(cb: () => void) { notifyResize = cb } observe() {} disconnect() {} })
+    const onInteractionStart = vi.fn()
     const onLayoutStabilized = vi.fn()
-    const { container } = render(<StableAfterContentBoundary className="" onInteractionStart={vi.fn()} onInteraction={vi.fn()} onInteractionReset={vi.fn()} onLayoutStabilized={onLayoutStabilized}><section>State panel</section></StableAfterContentBoundary>)
+    const { container } = render(
+      <StableAfterContentBoundary className="" onInteractionStart={onInteractionStart} onInteraction={vi.fn()} onInteractionReset={vi.fn()} onLayoutStabilized={onLayoutStabilized}>
+        <section data-nova-after-content-sticky-root>
+          <div data-nova-after-content-anchor="position"><button type="button">Tab</button></div>
+          <button type="button">Expand</button>
+        </section>
+      </StableAfterContentBoundary>,
+    )
     onLayoutStabilized.mockClear()
     act(() => notifyResize())
     expect(onLayoutStabilized).toHaveBeenCalledTimes(1)
     expect(container.querySelector('[data-nova-chat-after-content-reserve]')).not.toBeInTheDocument()
+
+    const stickyRoot = container.querySelector('[data-nova-after-content-sticky-root]')
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Tab' }))
+    expect(onInteractionStart).toHaveBeenLastCalledWith('position', stickyRoot)
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Expand' }))
+    expect(onInteractionStart).toHaveBeenLastCalledWith('auto')
   })
 
   it('persists AskInteractionCard draft across virtual unmounts and localizes tool verification', async () => {

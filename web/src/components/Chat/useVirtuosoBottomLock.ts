@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type UIEvent, type WheelEvent } from 'react'
+import { useReducedMotionConfig } from 'motion/react'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { DEFAULT_BOTTOM_THRESHOLD, isElementNearBottom, UPWARD_SCROLL_KEYS } from '@/lib/bottom-scroll-controller'
 
 export const VIRTUOSO_BOTTOM_THRESHOLD = DEFAULT_BOTTOM_THRESHOLD
+export type AfterContentAnchorMode = 'auto' | 'position'
+const DOWNWARD_SCROLL_KEYS = new Set(['ArrowDown', 'PageDown', 'End', ' '])
 
 export interface ScrollElementBottomIntoViewOptions {
   bottomInsetPx?: number
@@ -27,16 +30,19 @@ export function useVirtuosoBottomLock({
   resetKey, resetPosition = 'end', itemCount, autoFollowEnabled, revealAfterContent = false,
   visible = true, bottomInsetPx = 0, awayFromBottomThreshold = 160, resolveScroller,
 }: VirtuosoBottomLockOptions) {
+  const reducedMotion = useReducedMotionConfig()
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
   const scrollerElRef = useRef<HTMLElement | null>(null)
   const lockedRef = useRef(resetPosition === 'end')
   const followIdleBottomRef = useRef(!autoFollowEnabled && resetPosition === 'end')
   const pausedForAfterContentRef = useRef(false)
+  const afterContentRevealPendingRef = useRef(false)
   const afterContentAnchorRef = useRef<{ kind: 'bottom' } | { kind: 'position'; scrollTop: number } | null>(null)
   const pointerYRef = useRef<number | null>(null)
   const autoFollowRef = useRef(autoFollowEnabled)
   const prevAutoFollowRef = useRef(autoFollowEnabled)
   const visibleRef = useRef(visible)
+  const prevVisibleRef = useRef(visible)
   autoFollowRef.current = autoFollowEnabled
   visibleRef.current = visible
   const [isAwayFromBottom, setIsAwayFromBottom] = useState(false)
@@ -61,25 +67,33 @@ export function useVirtuosoBottomLock({
     lockedRef.current = false
     followIdleBottomRef.current = false
     pausedForAfterContentRef.current = false
+    afterContentRevealPendingRef.current = false
     afterContentAnchorRef.current = null
     updateAway()
   }, [updateAway])
 
-  const scrollToEndNow = useCallback(() => {
+  const scrollToEndNow = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
     if (itemCount <= 0) { setIsAwayFromBottom(false); return }
-    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
+    const effectiveBehavior = behavior === 'smooth' && !reducedMotion ? 'smooth' : 'auto'
+    if (effectiveBehavior === 'smooth') {
+      const el = getScroller()
+      if (el && el.scrollHeight > el.clientHeight && typeof el.scrollTo === 'function') {
+        el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior: 'smooth' })
+        setIsAwayFromBottom(false)
+        return
+      }
+    }
+    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: effectiveBehavior })
     const el = getScroller()
-    if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+    if (el && effectiveBehavior === 'auto') el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
     setIsAwayFromBottom(false)
-  }, [getScroller, itemCount])
+  }, [getScroller, itemCount, reducedMotion])
 
-  const tailSyncFrameRef = useRef<number | null>(null)
+  const syncingTailRef = useRef(false)
   const syncStreamingTailLayout = useCallback(() => {
-    if (!autoFollowRef.current || !visibleRef.current || !lockedRef.current || afterContentAnchorRef.current) return
-    if (tailSyncFrameRef.current !== null) return
-    const flush = () => {
-      tailSyncFrameRef.current = null
-      if (!autoFollowRef.current || !visibleRef.current || !lockedRef.current || afterContentAnchorRef.current) return
+    if (syncingTailRef.current || !autoFollowRef.current || !visibleRef.current || !lockedRef.current || afterContentAnchorRef.current) return
+    syncingTailRef.current = true
+    try {
       const el = getScroller()
       if (!el) return
       const rows = el.querySelectorAll<HTMLElement>('[data-nova-chat-tail-row]')
@@ -89,26 +103,37 @@ export function useVirtuosoBottomLock({
       const contentBottom = spacer ? spacer.getBoundingClientRect().top : tail.getBoundingClientRect().bottom
       const delta = contentBottom - (el.getBoundingClientRect().bottom - Math.max(0, bottomInsetPx || 0))
       if (delta > 0.5) el.scrollTop += delta
+    } finally {
+      syncingTailRef.current = false
     }
-    if (typeof requestAnimationFrame !== 'function') { flush(); return }
-    tailSyncFrameRef.current = requestAnimationFrame(flush)
   }, [bottomInsetPx, getScroller, scrollToEndNow])
-
-  useEffect(() => () => {
-    if (tailSyncFrameRef.current !== null) { cancelAnimationFrame(tailSyncFrameRef.current); tailSyncFrameRef.current = null }
-  }, [])
 
   const syncIdleBottomLayout = useCallback(() => {
     if (!visibleRef.current || afterContentAnchorRef.current) return
+    const el = getScroller()
+    if (revealAfterContent && !followIdleBottomRef.current) {
+      if (afterContentRevealPendingRef.current && el && el.clientHeight > 0) {
+        const reveal = el.querySelector<HTMLElement>('[data-nova-chat-after-content-reveal]')
+        if (reveal) {
+          afterContentRevealPendingRef.current = false
+          const delta = reveal.getBoundingClientRect().bottom - (el.getBoundingClientRect().bottom - Math.max(0, bottomInsetPx || 0))
+          if (delta > 0.5) {
+            if (typeof el.scrollTo === 'function') el.scrollTo({ top: el.scrollTop + delta, behavior: reducedMotion ? 'auto' : 'smooth' })
+            else el.scrollTop += delta
+          }
+        }
+      }
+      updateAway(el)
+      return
+    }
     if (followIdleBottomRef.current && lockedRef.current) {
-      const el = getScroller()
       if (el) {
         el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
         if (itemCount > 0 && !el.querySelector('[data-nova-chat-tail-row]')) virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
       }
     }
-    updateAway()
-  }, [getScroller, itemCount, updateAway])
+    updateAway(el)
+  }, [bottomInsetPx, getScroller, itemCount, reducedMotion, revealAfterContent, updateAway])
 
   const scrollerRef = useCallback((el: HTMLElement | Window | null) => {
     scrollerElRef.current = el instanceof HTMLElement ? el : null
@@ -123,23 +148,58 @@ export function useVirtuosoBottomLock({
     updateAway(el)
   }, [updateAway])
 
-  const onWheel = useCallback((e: WheelEvent<HTMLDivElement>) => { if (e.deltaY < 0) unlockByUser() }, [unlockByUser])
-  const onKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => { if (UPWARD_SCROLL_KEYS.has(e.key)) unlockByUser() }, [unlockByUser])
-  const onPointerDown = useCallback((e: PointerEvent<HTMLDivElement>) => { pointerYRef.current = e.clientY }, [])
-  const onPointerMove = useCallback((e: PointerEvent<HTMLDivElement>) => { if (pointerYRef.current !== null && e.clientY - pointerYRef.current > 8) unlockByUser() }, [unlockByUser])
+  const onWheel = useCallback((e: WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY !== 0) afterContentAnchorRef.current = null
+    if (e.deltaY < 0) unlockByUser()
+  }, [unlockByUser])
+  const onKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
+    if (UPWARD_SCROLL_KEYS.has(e.key)) { unlockByUser(); return }
+    if (DOWNWARD_SCROLL_KEYS.has(e.key) && !(e.target instanceof Element && e.target.closest('[data-nova-chat-after-content]'))) {
+      afterContentAnchorRef.current = null
+    }
+  }, [unlockByUser])
+  const onPointerDown = useCallback((e: PointerEvent<HTMLDivElement>) => {
+    // Ignore mouse text-selection drags while tracking touch/pen gestures (and synthetic pointer events without pointerType).
+    pointerYRef.current = e.pointerType === 'mouse' ? null : e.clientY
+    if (!(e.target instanceof Element && e.target.closest('[data-nova-chat-after-content]'))) {
+      afterContentAnchorRef.current = null
+      if (e.target === e.currentTarget) unlockByUser()
+    }
+  }, [unlockByUser])
+  const onPointerMove = useCallback((e: PointerEvent<HTMLDivElement>) => {
+    if (pointerYRef.current === null) return
+    if (Math.abs(e.clientY - pointerYRef.current) > 8) afterContentAnchorRef.current = null
+    if (e.clientY - pointerYRef.current > 8) unlockByUser()
+  }, [unlockByUser])
   const onPointerEnd = useCallback(() => { pointerYRef.current = null }, [])
   const onAtBottomStateChange = useCallback((atBottom: boolean) => { if (!atBottom) updateAway(); else setIsAwayFromBottom(false) }, [updateAway])
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToBottom = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
     lockedRef.current = true
     followIdleBottomRef.current = true
+    afterContentRevealPendingRef.current = false
     afterContentAnchorRef.current = null
-    scrollToEndNow()
+    scrollToEndNow(behavior)
   }, [scrollToEndNow])
 
-  const beginAfterContentInteraction = useCallback(() => {
+  const beginAfterContentInteraction = useCallback((mode: AfterContentAnchorMode = 'auto', stickyRoot?: HTMLElement | null) => {
     const el = getScroller()
-    if (el) afterContentAnchorRef.current = isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD) ? { kind: 'bottom' } : { kind: 'position', scrollTop: el.scrollTop }
+    if (!el) return
+    if (mode === 'position') {
+      lockedRef.current = false
+      followIdleBottomRef.current = false
+      pausedForAfterContentRef.current = false
+      let scrollTop = el.scrollTop
+      if (stickyRoot) {
+        const delta = stickyRoot.getBoundingClientRect().top - el.getBoundingClientRect().top
+        if (delta < -1) scrollTop = Math.max(0, el.scrollTop + delta)
+      }
+      afterContentAnchorRef.current = { kind: 'position', scrollTop }
+      return
+    }
+    afterContentAnchorRef.current = isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD)
+      ? { kind: 'bottom' }
+      : { kind: 'position', scrollTop: el.scrollTop }
   }, [getScroller])
 
   const releaseBottomLock = useCallback(() => { lockedRef.current = false; followIdleBottomRef.current = false; pausedForAfterContentRef.current = false }, [])
@@ -165,18 +225,39 @@ export function useVirtuosoBottomLock({
 
   const scrollToIndex = useCallback((index: number, options?: { align?: 'start' | 'center' | 'end'; behavior?: 'auto' | 'smooth'; offset?: number }) => {
     releaseBottomLock()
-    virtuosoRef.current?.scrollToIndex({ index, ...options })
-  }, [releaseBottomLock])
+    if (itemCount <= 0) return
+    const clamped = Math.max(0, Math.min(itemCount - 1, index))
+    const behavior = options?.behavior ?? (reducedMotion ? 'auto' : 'smooth')
+    virtuosoRef.current?.scrollToIndex({ align: options?.align ?? 'start', offset: options?.offset, index: clamped, behavior })
+    updateAway()
+  }, [itemCount, reducedMotion, releaseBottomLock, updateAway])
+
+  useLayoutEffect(() => {
+    const wasVisible = prevVisibleRef.current
+    prevVisibleRef.current = visible
+    if (!visible) return
+    if (!wasVisible) {
+      if (lockedRef.current && itemCount > 0 && (autoFollowRef.current || followIdleBottomRef.current)) {
+        afterContentAnchorRef.current = null
+        scrollToEndNow('auto')
+      }
+      updateAway()
+    }
+  }, [itemCount, scrollToEndNow, updateAway, visible])
 
   useLayoutEffect(() => {
     const wasAutoFollow = prevAutoFollowRef.current
     prevAutoFollowRef.current = autoFollowEnabled
     if (wasAutoFollow && !autoFollowEnabled && revealAfterContent) {
+      const wasLocked = lockedRef.current
       followIdleBottomRef.current = false
       lockedRef.current = false
       pausedForAfterContentRef.current = true
+      afterContentRevealPendingRef.current = wasLocked
+      if (wasLocked) syncIdleBottomLayout()
     } else if (!wasAutoFollow && autoFollowEnabled && !lockedRef.current) {
       const el = getScroller()
+      afterContentRevealPendingRef.current = false
       if (pausedForAfterContentRef.current) {
         pausedForAfterContentRef.current = false
         lockedRef.current = true
@@ -185,10 +266,11 @@ export function useVirtuosoBottomLock({
         lockedRef.current = !el || isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD)
       }
     }
-  }, [autoFollowEnabled, getScroller, revealAfterContent, scrollToEndNow])
+  }, [autoFollowEnabled, getScroller, revealAfterContent, scrollToEndNow, syncIdleBottomLayout])
 
   useLayoutEffect(() => {
     afterContentAnchorRef.current = null
+    afterContentRevealPendingRef.current = false
     pausedForAfterContentRef.current = false
     lockedRef.current = resetPosition === 'end'
     followIdleBottomRef.current = !autoFollowRef.current && resetPosition === 'end'

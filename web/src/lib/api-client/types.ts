@@ -131,7 +131,7 @@ export interface InteractiveImage extends ImageArtifactMeta {
 
 export interface InteractiveImageError {
   schema: 'interactive_image_error.v1' | string; story_id?: string; branch_id?: string; turn_id?: string
-  message?: string; created_at?: string
+  message?: string; error?: string; created_at?: string
 }
 
 export interface TokenUsageCall extends TokenUsageMetrics {
