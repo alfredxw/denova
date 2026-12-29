@@ -1,5 +1,5 @@
 import { useMemo, useRef } from 'react'
-import type { AgentAskInteraction, InteractiveImage, InteractiveImageError } from '@/lib/api'
+import type { AgentAskInteraction, InteractiveImage, InteractiveImageError, InteractiveImageStatus } from '@/lib/api'
 import { selectAgentTokenUsageRecords, type AgentTokenUsageRecord } from '@/lib/agent-message-view'
 import { reconcileTimelineItems, type AgentMessageMetadata, type AgentUIMessage } from '@/lib/agent-ui'
 import { agentMessageDisplayText, agentMessageHasDataPart, createAgentDataMessage, createAgentReasoningMessage, createAgentTextMessage, createAgentToolMessage } from '@/lib/agent-ui-message'
@@ -13,10 +13,21 @@ function parseJSON(raw?: string): Record<string, unknown> | null {
   try { const p = JSON.parse(raw); return p && typeof p === 'object' ? p as Record<string, unknown> : null } catch { return null }
 }
 const readImage = (raw?: string) => { const r = parseJSON(raw); return r?.schema === 'interactive_image.v1' && typeof r.image_path === 'string' && r.image_path ? r as unknown as InteractiveImage : undefined }
-const readImageErr = (raw?: string) => { const r = parseJSON(raw); return r?.schema === 'interactive_image_error.v1' ? r as unknown as InteractiveImageError : undefined }
+const readImageErr = (raw?: string): InteractiveImageError | undefined => {
+  const r = parseJSON(raw)
+  if (r?.schema !== 'interactive_image_error.v1') return undefined
+  const message = typeof r.message === 'string' && r.message.trim()
+    ? r.message
+    : typeof r.error === 'string' && r.error.trim()
+      ? r.error
+      : undefined
+  return { ...(r as unknown as InteractiveImageError), ...(message ? { message } : {}) }
+}
 
 interface TurnProjectionCacheEntry {
   optimistic: InteractiveImage[] | undefined
+  isGeneratingImage: boolean
+  ephemeralImageError: InteractiveImageError | undefined
   userKey: string | undefined
   assistantKey: string | undefined
   messages: AgentUIMessage[]
@@ -33,11 +44,20 @@ const displayMeta = (e: TurnDisplayEvent): AgentMessageMetadata => ({
   parent_call_id: e.parent_call_id, tool_presentation: e.tool_presentation,
 })
 
-function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined, renderKeyFor: (id: string, role: 'user' | 'assistant') => string | undefined) {
+function projectTurn(
+  turn: TurnEvent,
+  optimistic: InteractiveImage[] | undefined,
+  isGeneratingImage: boolean,
+  ephemeralImageError: InteractiveImageError | undefined,
+  renderKeyFor: (id: string, role: 'user' | 'assistant') => string | undefined,
+) {
   const userKey = renderKeyFor(turn.id, 'user')
   const assistantKey = renderKeyFor(turn.id, 'assistant')
   const cached = turnProjectionCache.get(turn)
-  if (cached && cached.optimistic === optimistic && cached.userKey === userKey && cached.assistantKey === assistantKey) {
+  if (
+    cached && cached.optimistic === optimistic && cached.isGeneratingImage === isGeneratingImage
+    && cached.ephemeralImageError === ephemeralImageError && cached.userKey === userKey && cached.assistantKey === assistantKey
+  ) {
     return cached.messages
   }
 
@@ -78,8 +98,17 @@ function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined
   for (const img of [...deferredImages.map((e) => readImage(e.result)).filter((i): i is InteractiveImage => Boolean(i)), ...(optimistic || [])]) {
     if (img.image_path && !images.some((cur) => cur.image_path === img.image_path)) images.push(img)
   }
-  const imageError = [...deferredImages].reverse().map((e) => readImageErr(e.result)).find(Boolean)
-  const imageStatus = images.length ? 'success' : [...deferredImages].reverse().map((e) => e.status).find((s): s is 'running' | 'success' | 'error' => s === 'running' || s === 'success' || s === 'error')
+  const persistedImageError = [...deferredImages].reverse().map((e) => readImageErr(e.result)).find(Boolean)
+  const imageError = isGeneratingImage ? undefined : (ephemeralImageError || persistedImageError)
+  // Ignore orphaned persisted "running" statuses left by legacy journals; live
+  // in-flight progress is driven solely by the current session's generatingTurnId.
+  const imageStatus: InteractiveImageStatus | undefined = isGeneratingImage
+    ? 'running'
+    : images.length
+      ? 'success'
+      : imageError
+        ? 'error'
+        : undefined
   const meta: AgentMessageMetadata = {
     display_role: 'assistant', created_at: turn.ts, turn_id: turn.id, navigation_turn_id: turn.id,
     run_id: turn.run_id, agent_kind: turn.agent_kind, turn_versions: turn.versions, turn_version_index: turn.version_idx, display_phase: 'final',
@@ -93,7 +122,7 @@ function projectTurn(turn: TurnEvent, optimistic: InteractiveImage[] | undefined
     })
   }
   messages.push(...after)
-  turnProjectionCache.set(turn, { optimistic, userKey, assistantKey, messages })
+  turnProjectionCache.set(turn, { optimistic, isGeneratingImage, ephemeralImageError, userKey, assistantKey, messages })
   return messages
 }
 
@@ -120,11 +149,13 @@ function projectPendingEvent(e: TurnDisplayEvent, index: number): AgentUIMessage
 
 /** Projects persisted turns and ephemeral display events into the shared UI message protocol. */
 export function useStoryStageMessages({
-  pendingAsk, snapshot, rewindTurnId, liveMessages, streaming, stageKey, liveTurnNavigationAnchorId, optimisticInteractiveImages, belongsToStage, renderKeyFor,
+  pendingAsk, snapshot, rewindTurnId, liveMessages, streaming, stageKey, liveTurnNavigationAnchorId, optimisticInteractiveImages, generatingInteractiveImageTurnId, interactiveImageErrors, belongsToStage, renderKeyFor,
 }: {
   pendingAsk?: AgentAskInteraction; snapshot: Snapshot | null; rewindTurnId?: string; liveMessages: AgentUIMessage[]
   streaming: boolean; stageKey: string; liveTurnNavigationAnchorId: string
   optimisticInteractiveImages: Record<string, InteractiveImage[]>
+  generatingInteractiveImageTurnId?: string | null
+  interactiveImageErrors?: Record<string, InteractiveImageError>
   belongsToStage: (stageKey: string) => boolean; renderKeyFor: (turnId: string, role: 'user' | 'assistant') => string | undefined
 }) {
   const storyPathTurns = useMemo(() => {
@@ -147,8 +178,14 @@ export function useStoryStageMessages({
 
   // Project persisted turns independently from streaming liveMessages so historical message references stay stable.
   const persistedTurnMessages = useMemo(
-    () => storyPathTurns.flatMap((turn) => projectTurn(turn, optimisticInteractiveImages[turn.id], renderKeyFor)),
-    [optimisticInteractiveImages, renderKeyFor, storyPathTurns],
+    () => storyPathTurns.flatMap((turn) => projectTurn(
+      turn,
+      optimisticInteractiveImages[turn.id],
+      Boolean(generatingInteractiveImageTurnId && generatingInteractiveImageTurnId === turn.id),
+      interactiveImageErrors?.[turn.id],
+      renderKeyFor,
+    )),
+    [generatingInteractiveImageTurnId, interactiveImageErrors, optimisticInteractiveImages, renderKeyFor, storyPathTurns],
   )
 
   const persistedNavItems = useMemo<TurnNavigationItem[]>(

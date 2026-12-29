@@ -96,6 +96,38 @@ func (s *Store) AppendTurnDisplayEvent(storyID, branchID, turnID string, event D
 	})
 }
 
+// AppendTurnMediaEvent attaches a settled non-causal media display event
+// (such as an interactive illustration) to any turn on the target branch's
+// active path without requiring turnID to remain the latest turn.
+func (s *Store) AppendTurnMediaEvent(storyID, branchID, turnID string, event DisplayEvent) error {
+	events := sanitizeDisplayEvents([]DisplayEvent{event})
+	if len(events) == 0 {
+		return nil
+	}
+	return s.withStoryMutation(storyID, func() error {
+		meta, lines, branchID, branch, err := s.loadBranchLocked(storyID, branchID)
+		if err != nil {
+			return err
+		}
+		if turnID = strings.TrimSpace(turnID); turnID == "" {
+			return fmt.Errorf("media display event requires a turn ID")
+		}
+		path, pathSet := eventPath(branch.Head, eventsByID(lines))
+		if !pathSet[turnID] {
+			return fmt.Errorf("turn is not on current branch path: %s", turnID)
+		}
+		if _, target := turnRecordOnPath(path, turnID); target == nil {
+			return fmt.Errorf("turn not found: %s", turnID)
+		}
+		now := nowUTC()
+		meta.UpdatedAt = now
+		return s.appendAndSyncLocked(storyID, meta, TurnDisplayAppendedEvent{
+			storyEventHeader: newEventHeader(StoryEventTypeTurnDisplayAppended, newID("tda"), turnID, branchID, now),
+			TurnID:           turnID, Display: events[0],
+		})
+	})
+}
+
 func (s *Store) RewindToTurnParent(storyID string, req RewindTurnRequest) error {
 	return s.withStoryMutation(storyID, func() error {
 		turnID := strings.TrimSpace(req.TurnID)

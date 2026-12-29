@@ -528,3 +528,37 @@ func TestLegacyBranchAndRewindJSONLWithoutParentCheckpointsSelfHeal(t *testing.T
 		t.Fatalf("legacy BranchHeadMoved after consecutive rewind = %+v", mRewound)
 	}
 }
+
+func TestAppendTurnMediaEventAllowsHistoricalTurnOnActiveBranchAndRejectsOffPath(t *testing.T) {
+	store := newTestStore(t)
+	story := createTestStory(t, store, CreateStoryRequest{Title: "Media Attachment"})
+	t1 := appendSimpleTurn(t, store, story.ID, "main", "Open gate", "The iron gate creaks open.")
+	t2 := appendSimpleTurn(t, store, story.ID, "main", "Step inside", "A lantern sways above the hall.")
+
+	// Causal execution display events remain restricted to the latest turn.
+	if err := store.AppendTurnDisplayEvent(story.ID, "main", t1.ID, DisplayEvent{ID: "late-thought", Role: "thinking", Content: "late"}); !errors.Is(err, ErrHistoricalTurnRequiresBranch) {
+		t.Fatalf("AppendTurnDisplayEvent on historical turn = %v, want ErrHistoricalTurnRequiresBranch", err)
+	}
+
+	// Non-causal media attachment succeeds on historical Turn 1 even after Turn 2 is committed.
+	mediaEv := DisplayEvent{
+		ID: "img-t1", Role: "tool_call", Content: "generate_interactive_image", Name: "generate_interactive_image",
+		Status: "success", Result: `{"schema":"interactive_image.v1","story_id":"` + story.ID + `","branch_id":"main","turn_id":"` + t1.ID + `","image_path":"assets/game/` + story.ID + `/scene.png"}`,
+	}
+	must(t, store.AppendTurnMediaEvent(story.ID, "main", t1.ID, mediaEv))
+
+	snap := mustSnapshot(t, store, story.ID, "main")
+	if len(snap.Turns) != 2 || snap.Turns[0].ID != t1.ID || snap.Turns[1].ID != t2.ID {
+		t.Fatalf("unexpected turns after media append: %+v", snap.Turns)
+	}
+	if len(snap.Turns[0].DisplayEvents) != 1 || snap.Turns[0].DisplayEvents[0].ID != "img-t1" || snap.Turns[0].DisplayEvents[0].Status != "success" {
+		t.Fatalf("historical turn missing projected media event: %+v", snap.Turns[0].DisplayEvents)
+	}
+
+	// Sibling branch turn must be rejected when targeting main.
+	b2 := ok(store.CreateBranch(story.ID, CreateBranchRequest{ParentEventID: t1.ID, Title: "Alt"}))(t)
+	t3Alt := appendSimpleTurn(t, store, story.ID, b2.ID, "Climb wall", "Rain pours on the roof.")
+	if err := store.AppendTurnMediaEvent(story.ID, "main", t3Alt.ID, mediaEv); err == nil {
+		t.Fatal("expected off-path turn media append to fail")
+	}
+}

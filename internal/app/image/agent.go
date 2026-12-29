@@ -59,11 +59,6 @@ func (r AgentGenerateResult) MissingImageError() error {
 	return ErrImageOutputMissing
 }
 
-type imageAgentRunHooks struct {
-	OnAccepted         func() error
-	OnInteractiveImage func(*imageasset.InteractiveResult) error
-}
-
 func (s *Service) GenerateProjectWithAgent(ctx context.Context, projectID string, req AgentGenerateRequest) (AgentGenerateResult, error) {
 	if err := validateAgentCommandID(req.CommandID); err != nil {
 		return AgentGenerateResult{}, err
@@ -73,10 +68,10 @@ func (s *Service) GenerateProjectWithAgent(ctx context.Context, projectID string
 		return AgentGenerateResult{}, err
 	}
 	defer runtime.Release()
-	return s.generateWithAgentUsingHooks(runtime, req, imageAgentRunHooks{})
+	return s.generateWithAgent(runtime, req)
 }
 
-func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerateRequest, hooks imageAgentRunHooks) (AgentGenerateResult, error) {
+func (s *Service) generateWithAgent(runtime *Runtime, req AgentGenerateRequest) (AgentGenerateResult, error) {
 	req.CommandID = strings.TrimSpace(req.CommandID)
 	if err := validateAgentCommandID(req.CommandID); err != nil {
 		return AgentGenerateResult{}, err
@@ -86,7 +81,7 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 		return AgentGenerateResult{}, err
 	}
 	var result AgentGenerateResult
-	var runErr, hookErr error
+	var runErr error
 	runCtx, cancelRun := context.WithCancel(runtime.Context())
 	defer cancelRun()
 	accepted, err := runtime.ExecutionRuntime.Start(runCtx, agentexecution.StartRequest{
@@ -114,9 +109,6 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 				}
 				if img := eventInteractiveImage(payload, toolName, content); img != nil {
 					result.InteractiveImage = img
-					if hooks.OnInteractiveImage != nil && hookErr == nil {
-						hookErr = hooks.OnInteractiveImage(img)
-					}
 				}
 				if cover, err := agenttools.ParseBookCoverResult(toolName, content); err != nil {
 					slog.WarnContext(context.Background(), "[image-agent] decode book cover ToolResult failed", "tool", strings.TrimSpace(toolName), "error", err)
@@ -136,17 +128,10 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 		}
 		return result, err
 	}
-	if hooks.OnAccepted != nil {
-		if err := hooks.OnAccepted(); err != nil {
-			cancelRun()
-			_ = accepted.Wait(runCtx)
-			return result, err
-		}
-	}
 	outcome := accepted.Wait(runCtx)
 	result.AssistantText = cmp.Or(strings.TrimSpace(conv.assistant), strings.TrimSpace(outcome.Content))
-	if err := cmp.Or(hookErr, runErr); err != nil {
-		return result, err
+	if runErr != nil {
+		return result, runErr
 	}
 	if outcome.Status != agentrun.OutcomeCompleted {
 		return result, cmp.Or(outcome.Error, fmt.Errorf("image Agent did not complete: status=%s reason=%s", outcome.Status, strings.TrimSpace(outcome.Reason)))

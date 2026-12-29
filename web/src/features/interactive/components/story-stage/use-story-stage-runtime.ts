@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { toast } from '@/lib/toast'
-import { createAgentCommandID, type AgentCommandReceipt, type AgentQueuedCommandAction, type AgentRuntimeQueuedCommand, type AgentRuntimeRecoveryAction, type AgentRuntimeRecoveryReceipt, type InteractiveImage } from '@/lib/api'
+import { createAgentCommandID, type AgentCommandReceipt, type AgentQueuedCommandAction, type AgentRuntimeQueuedCommand, type AgentRuntimeRecoveryAction, type AgentRuntimeRecoveryReceipt, type InteractiveImage, type InteractiveImageError } from '@/lib/api'
 import { localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
 import type { AgentUIMessage, TimelineStreamEvent } from '@/lib/agent-ui'
 import { createAgentDataMessage } from '@/lib/agent-ui-message'
@@ -67,10 +67,10 @@ const runtimeFromActive = (a: ActiveInteractiveChat, connection: StoryStageRunti
 /** Coordinates one durable game agent operation, commands, image generation, and resumable SSE observation. */
 export function useStoryStageRuntime({
   storyId, branchId, stageKey, input, editingTurnId, styleScenes, streaming, branchTerminal, blocked,
-  autoImageEnabled = true, stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted, onTurnPersisted, onDone,
+  autoImageEnabled = true, autoImageIntervalTurns = 1, stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted, onTurnPersisted, onDone,
 }: {
   storyId: string; branchId: string; stageKey: string; input: string; editingTurnId?: string; styleScenes: string[]
-  streaming: boolean; branchTerminal: boolean; blocked: boolean; autoImageEnabled?: boolean; stageRun: StoryStageRunState; snapshot: Snapshot | null
+  streaming: boolean; branchTerminal: boolean; blocked: boolean; autoImageEnabled?: boolean; autoImageIntervalTurns?: number; stageRun: StoryStageRunState; snapshot: Snapshot | null
   liveTurnNavigationAnchorId: string; t: TFunction; liveTurn: LiveTurnIdentity; onSubmissionAccepted: () => void
   onTurnPersisted: (event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => Snapshot | void
   onDone: (options?: { silent?: boolean; includeBranches?: boolean }) => void | Promise<Snapshot | void>
@@ -78,8 +78,30 @@ export function useStoryStageRuntime({
   const setStoryStageRun = useInteractiveStore((s) => s.setStoryStageRun)
   const [commandSubmitting, setCommandSubmitting] = useState(false), [queueActionPendingCommandID, setQueueActionPendingCommandID] = useState('')
   const [optimisticImages, setOptimisticImages] = useState<Record<string, InteractiveImage[]>>({}), [generatingTurnId, setGeneratingTurnId] = useState<string | null>(null)
+  const [imageErrors, setImageErrors] = useState<Record<string, InteractiveImageError>>({})
   const busyRef = useRef(false), cmdIDsRef = useRef(new Map<string, string>()), recoveryAbortRef = useRef<AgentRuntimeRecoveryAction | null>(null)
-  useEffect(() => setOptimisticImages({}), [stageKey])
+  const imageGenRef = useRef<{ stageKey: string; turnId: string; controller: AbortController } | null>(null)
+  const stageKeyRef = useRef(stageKey)
+  stageKeyRef.current = stageKey
+
+  useEffect(() => {
+    const active = imageGenRef.current
+    if (active && active.stageKey !== stageKey) {
+      imageGenRef.current = null
+      active.controller.abort()
+      setGeneratingTurnId(null)
+    }
+    setOptimisticImages({})
+    setImageErrors({})
+  }, [stageKey])
+
+  useEffect(() => () => {
+    const active = imageGenRef.current
+    if (active) {
+      imageGenRef.current = null
+      active.controller.abort()
+    }
+  }, [])
 
   const updateStageRun = useCallback((u: Partial<StoryStageRunState> | ((c: StoryStageRunState) => StoryStageRunState)) => setStoryStageRun(stageKey, u), [setStoryStageRun, stageKey])
   const setStageRuntime = useCallback((r: StoryStageRuntimeState | ((c: StoryStageRuntimeState) => StoryStageRuntimeState)) => updateStageRun((c) => ({ ...c, runtime: typeof r === 'function' ? r(c.runtime) : r })), [updateStageRun])
@@ -159,22 +181,64 @@ export function useStoryStageRuntime({
     })
   }
 
-  const generateImageForTurn = async (turnId: string, source: 'manual' | 'auto' = 'manual', force = true) => {
-    if (!turnId || !storyId) { toast.error(t('storyStage.interactiveImage.targetMissing')); return null }
-    if (generatingTurnId) { toast.warning(t('storyStage.interactiveImage.alreadyGenerating')); return null }
-    const targetBranch = branchId || snapshot?.branch_id || ''
-    const retryKey = agentCommandRetryKey(stageKey, 'interactive-image', { storyId, branchId: targetBranch, turnId, source, force })
-    const command_id = source === 'auto' ? autoImageCommandID(storyId, targetBranch, turnId) : rememberAgentCommandID(cmdIDsRef.current, retryKey, createAgentCommandID)
-    setGeneratingTurnId(turnId); setActivity(t('storyStage.interactiveImage.generating'))
-    try {
-      const res = await generateInteractiveImage(storyId, { command_id, branch_id: targetBranch, turn_id: turnId, source, force })
-      if (source === 'manual') cmdIDsRef.current.delete(retryKey)
-      rememberImage(res.image); await onDone({ silent: true }); return res
-    } catch (error) {
-      if (source === 'manual' && isKnownAgentCommandOutcome(error)) cmdIDsRef.current.delete(retryKey)
-      toast.error(t('storyStage.interactiveImage.generateFailed'), { description: error instanceof Error ? error.message : t('storyStage.interactiveImage.generateFailed') })
+  const cancelImageGeneration = useCallback((turnId?: string) => {
+    const active = imageGenRef.current
+    if (!active) return
+    if (turnId && active.turnId !== turnId) return
+    imageGenRef.current = null
+    active.controller.abort()
+    setGeneratingTurnId(null)
+  }, [])
+
+  const generateImageForTurn = async (turnId: string, source: 'manual' | 'auto' = 'manual', force = true, explicitBranchId?: string) => {
+    if (!turnId || !storyId) {
+      if (source === 'manual') toast.error(t('storyStage.interactiveImage.targetMissing'))
       return null
-    } finally { setGeneratingTurnId(null); setActivity('') }
+    }
+    if (imageGenRef.current) {
+      if (source === 'manual') toast.warning(t('storyStage.interactiveImage.alreadyGenerating'))
+      return null
+    }
+    const startedStageKey = stageKeyRef.current
+    const targetBranch = explicitBranchId || branchId || snapshot?.branch_id || ''
+    const retryKey = agentCommandRetryKey(startedStageKey, 'interactive-image', { storyId, branchId: targetBranch, turnId, source, force })
+    const command_id = source === 'auto' ? autoImageCommandID(storyId, targetBranch, turnId) : rememberAgentCommandID(cmdIDsRef.current, retryKey, createAgentCommandID)
+    const controller = new AbortController()
+    imageGenRef.current = { stageKey: startedStageKey, turnId, controller }
+    setGeneratingTurnId(turnId)
+    setImageErrors((cur) => {
+      if (!(turnId in cur)) return cur
+      const next = { ...cur }
+      delete next[turnId]
+      return next
+    })
+    try {
+      const res = await generateInteractiveImage(storyId, { command_id, branch_id: targetBranch, turn_id: turnId, source, force }, { signal: controller.signal })
+      if (source === 'manual') cmdIDsRef.current.delete(retryKey)
+      if (controller.signal.aborted || imageGenRef.current?.controller !== controller || stageKeyRef.current !== startedStageKey) return null
+      if (!res.skipped && res.image) {
+        rememberImage(res.image)
+        await onDone({ silent: true, includeBranches: false })
+      }
+      return res
+    } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) return null
+      if (source === 'manual' && isKnownAgentCommandOutcome(error)) cmdIDsRef.current.delete(retryKey)
+      const message = error instanceof Error && error.message.trim() ? error.message : t('storyStage.interactiveImage.generateFailed')
+      if (stageKeyRef.current === startedStageKey) {
+        setImageErrors((cur) => ({
+          ...cur,
+          [turnId]: { schema: 'interactive_image_error.v1', story_id: storyId, branch_id: targetBranch, turn_id: turnId, message },
+        }))
+        toast.error(t('storyStage.interactiveImage.generateFailed'), { description: message })
+      }
+      return null
+    } finally {
+      if (imageGenRef.current?.controller === controller) {
+        imageGenRef.current = null
+        setGeneratingTurnId(null)
+      }
+    }
   }
 
   async function retryLoop<T>(ac: AbortController, isDisposed: () => boolean, warnMsg: string, step: () => Promise<{ done: true; value: T } | { done: false }>, onRetryError?: (err: unknown) => boolean | void): Promise<T | undefined> {
@@ -238,18 +302,26 @@ export function useStoryStageRuntime({
     if (!isAbortError(error)) appendError(error)
   }
 
-  async function completeStream({ finishedNormally, receivedPersistedTurn, persistedSnapshot }: StoryStageStreamOutcome) {
+  async function completeStream({ receivedPersistedTurn, persistedSnapshot }: StoryStageStreamOutcome): Promise<Snapshot | undefined> {
     let nextSnapshot: Snapshot | void = persistedSnapshot
     try {
       if (persistedSnapshot) void Promise.resolve(onDone({ silent: true, includeBranches: false })).catch((e) => console.warn('[interactive-stage] Silent refresh failed', e))
       else nextSnapshot = await onDone(receivedPersistedTurn ? { silent: true } : undefined)
     } finally { try { await refreshProjection('disconnected') } catch (e) { console.warn('[interactive-stage] Failed to refresh settled projection', e) } }
-    if (finishedNormally && storyId && autoImageEnabled) {
-      const target = nextSnapshot || snapshot, turn = target?.turns?.[target.turns.length - 1]
-      if (turn) {
-        const targetBranch = target.branch_id || branchId
-        const res = await generateInteractiveImage(storyId, { command_id: autoImageCommandID(storyId, targetBranch, turn.id), branch_id: targetBranch, turn_id: turn.id, source: 'auto', force: false }).catch(() => null)
-        if (res && !res.skipped) { rememberImage(res.image); await onDone({ silent: true, includeBranches: false }) }
+    return (nextSnapshot || snapshot) ?? undefined
+  }
+
+  async function settleCompletedStream(outcome: StoryStageStreamOutcome, ac: AbortController) {
+    const settledSnapshot = await completeStream(outcome)
+    // Release the narrative streaming lock immediately so the player can read
+    // choices or submit the next turn while post-turn auto-image runs asynchronously.
+    finishRun(ac)
+    if (outcome.finishedNormally && storyId && autoImageEnabled) {
+      const turn = settledSnapshot?.turns?.[settledSnapshot.turns.length - 1]
+      const turnNumber = settledSnapshot?.turn_count ?? settledSnapshot?.turns?.length ?? 0
+      const interval = Math.max(1, autoImageIntervalTurns || 1)
+      if (turn && (interval <= 1 || (turnNumber > 0 && turnNumber % interval === 0))) {
+        void generateImageForTurn(turn.id, 'auto', false, settledSnapshot?.branch_id || branchId)
       }
     }
   }
@@ -320,7 +392,7 @@ export function useStoryStageRuntime({
       if (isDisposed()) return
       project(rec, 'connected'); setActivity(t('storyStage.activity.thinking'))
       const outcome = await observeStream(stream, ac, isDisposed)
-      if (outcome.terminalEventReceived) { await completeStream(outcome); finishRun(ac) }
+      if (outcome.terminalEventReceived) await settleCompletedStream(outcome, ac)
     } catch (error) {
       if (!isDisposed() && !isAbortError(error)) {
         if (isRetryableErr(error)) { setDisconnectedStreaming(); setActivity(t('storyStage.activity.recovering')); throw error }
@@ -443,7 +515,7 @@ export function useStoryStageRuntime({
       const stream = await sendInteractiveMessage({ ...req, command_id, signal: ac.signal })
       cmdIDsRef.current.delete(retryKey); accept(); setBusy(false)
       const outcome = await observeStream(stream, ac)
-      if (outcome.terminalEventReceived) { await completeStream(outcome); finishRun(ac) }
+      if (outcome.terminalEventReceived) await settleCompletedStream(outcome, ac)
       return true
     } catch (error) {
       if (isKnownAgentCommandOutcome(error)) cmdIDsRef.current.delete(retryKey)
@@ -537,7 +609,8 @@ export function useStoryStageRuntime({
   })
 
   return {
-    commandSubmitting, queueActionPendingCommandID, optimisticImages, generatingTurnId, generateImageForTurn,
+    commandSubmitting, queueActionPendingCommandID, optimisticImages, generatingTurnId, imageErrors,
+    generateImageForTurn, cancelImageGeneration,
     project, setMessages, setActivity, abandonPendingTurn, send, stop, suspend, resumeTask,
     steerQueuedCommand: (item: AgentRuntimeQueuedCommand) => submitQueuedControl(item, 'steer_queued'),
     deleteQueuedCommand: (item: AgentRuntimeQueuedCommand) => submitQueuedControl(item, 'cancel_queued', 'user_deleted'),

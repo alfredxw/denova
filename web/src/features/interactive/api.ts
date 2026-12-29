@@ -16,8 +16,12 @@ import type {
   TurnPresentationPatch, UpdateBranchPlanResult, UpdateTurnNarrativeResult,
 } from './types'
 
+// Bounds browser wait time for interactive image generation slightly above the
+// backend provider/ComfyUI upper deadlines so stalled proxies cannot hang forever.
+export const INTERACTIVE_IMAGE_REQUEST_TIMEOUT_MS = 11 * 60 * 1000
+
 const storyPath = (id: string, suffix = '') => `/api/interactive/stories/${encodeURIComponent(id)}${suffix}`
-const sendJSON = <T>(url: string, method: 'POST' | 'PATCH' | 'PUT', body: unknown, init?: { timeoutMs?: number }): Promise<T> =>
+const sendJSON = <T>(url: string, method: 'POST' | 'PATCH' | 'PUT', body: unknown, init?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> =>
   requestJSON(url, { ...init, method, headers: jsonHeaders, body: JSON.stringify(body) })
 
 const presetApi = <T extends object, K extends string>(base: string, key: K) => ({
@@ -59,7 +63,15 @@ export const updateInteractiveBranchPlan = (id: string, branchId: string, input:
 export const switchInteractiveBranch = (id: string, branch_id: string): Promise<void> => sendJSON(storyPath(id, '/switch-branch'), 'POST', { branch_id })
 export const switchInteractiveTurnVersion = (id: string, input: { branch_id: string; turn_id: string; version_turn_id: string }): Promise<void> => sendJSON(storyPath(id, '/switch-turn-version'), 'POST', input)
 export const updateInteractiveTurnNarrative = (id: string, turnId: string, input: { branch_id: string; narrative: string; expected_narrative: string }): Promise<UpdateTurnNarrativeResult> => sendJSON(storyPath(id, `/turns/${encodeURIComponent(turnId)}/narrative`), 'PATCH', input)
-export const generateInteractiveImage = (id: string, input: { command_id: string; branch_id?: string; turn_id: string; source: 'manual' | 'auto'; force?: boolean }): Promise<{ enabled?: boolean; skipped?: boolean; skipped_reason?: string; image?: InteractiveImage }> => sendJSON(storyPath(id, '/images/generate'), 'POST', input, { timeoutMs: 0 })
+export const generateInteractiveImage = (
+  id: string,
+  input: { command_id: string; branch_id?: string; turn_id: string; source: 'manual' | 'auto'; force?: boolean },
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<{ enabled?: boolean; skipped?: boolean; skipped_reason?: string; image?: InteractiveImage }> =>
+  sendJSON(storyPath(id, '/images/generate'), 'POST', input, {
+    timeoutMs: options?.timeoutMs ?? INTERACTIVE_IMAGE_REQUEST_TIMEOUT_MS,
+    signal: options?.signal,
+  })
 export const updateInteractiveTurnPresentation = (id: string, turnId: string, input: { branch_id: string; presentation: TurnPresentationPatch }): Promise<void> => sendJSON(storyPath(id, `/turns/${encodeURIComponent(turnId)}/presentation`), 'PATCH', input)
 
 async function openTimelineStream(url: string, headerTimeoutMs: number, signal?: AbortSignal, init?: RequestInit): Promise<ReadableStream<TimelineStreamEvent>> {

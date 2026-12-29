@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	apptask "denova/internal/app/task"
+	"denova/internal/assetstore"
 	imageasset "denova/internal/image/asset"
 	imagepreset "denova/internal/image/preset"
 	"denova/internal/interactive"
@@ -68,31 +69,11 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	if should, reason := shouldGenerateInteractiveImage(storyCtx.Meta.ImageSettings, storyCtx.Snapshot.Turns, turnIndex, source, req.Force); !should {
 		return InteractiveGenerateResult{Enabled: storyCtx.Meta.ImageSettings.Mode != interactive.StoryImageModeManual, Skipped: true, SkippedReason: reason}, nil
 	}
-	if !req.Force {
-		for i := len(turn.DisplayEvents) - 1; i >= 0; i-- {
-			if strings.TrimSpace(turn.DisplayEvents[i].Name) == interactiveImageToolName || strings.TrimSpace(turn.DisplayEvents[i].Content) == interactiveImageToolName {
-				return InteractiveGenerateResult{Enabled: true, Skipped: true, SkippedReason: "already_exists"}, nil
-			}
-		}
+	if !req.Force && hasSettledInteractiveImage(turn.DisplayEvents) {
+		return InteractiveGenerateResult{Enabled: true, Skipped: true, SkippedReason: "already_exists"}, nil
 	}
 
 	argsRaw, _ := json.Marshal(map[string]any{"command_id": req.CommandID, "source": source, "force": req.Force})
-	appendEvent := func(status, result string) error {
-		pres := agenttool.UniformToolPresentation(agenttool.ToolPresentationInteractiveMedia)
-		return store.AppendTurnDisplayEvent(storyID, storyCtx.Snapshot.BranchID, turn.ID, interactive.DisplayEvent{
-			ID: eventID, Role: "tool_call", Content: interactiveImageToolName, Name: interactiveImageToolName,
-			Status: status, Args: string(argsRaw), Result: result, ToolPresentation: &pres,
-		})
-	}
-	appendErr := func(cause error) error {
-		msg := "interactive image generation failed"
-		if cause != nil && strings.TrimSpace(cause.Error()) != "" {
-			msg = cause.Error()
-		}
-		raw, _ := json.Marshal(map[string]string{"schema": "interactive_image_error.v1", "error": msg})
-		_ = appendEvent("error", string(raw))
-		return fmt.Errorf("%w: %v", ErrExecution, cause)
-	}
 	appendSuccess := func(image *imageasset.InteractiveResult) error {
 		if image == nil {
 			return errors.New("image Agent returned no interactive image")
@@ -101,7 +82,11 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 		if err != nil {
 			return err
 		}
-		return appendEvent("success", string(raw))
+		pres := agenttool.UniformToolPresentation(agenttool.ToolPresentationInteractiveMedia)
+		return store.AppendTurnMediaEvent(storyID, storyCtx.Snapshot.BranchID, turn.ID, interactive.DisplayEvent{
+			ID: eventID, Role: "tool_call", Content: interactiveImageToolName, Name: interactiveImageToolName,
+			Status: "success", Args: string(argsRaw), Result: string(raw), ToolPresentation: &pres,
+		})
 	}
 
 	preset := loadImagePreset(runtime.Config.DataDir(), storyCtx.Meta.ImageSettings.PresetID)
@@ -110,31 +95,57 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	if turnIndex < 0 {
 		altText = altTitle + " 互动图像"
 	}
-	result, err := s.generateWithAgentUsingHooks(runtime, AgentGenerateRequest{
+	result, err := s.generateWithAgent(runtime, AgentGenerateRequest{
 		CommandID: req.CommandID, Purpose: "interactive_image",
 		SourceContext: interactiveImageSourceContext(storyCtx.Meta, storyCtx.Snapshot.Turns, turnIndex),
 		SystemPrompt:  interactiveImageSystemPrompt(preset), ToolPrompt: preset.PromptForTargets(imagepreset.TargetToolRequest),
 		SkillName: interactiveImageSkill, StoryID: storyID, BranchID: storyCtx.Snapshot.BranchID, TurnID: turn.ID, AltText: altText,
-	}, imageAgentRunHooks{
-		OnAccepted:         func() error { return appendEvent("running", "") },
-		OnInteractiveImage: appendSuccess,
 	})
 	if err != nil {
+		discardInteractiveImage(runtime.Workspace, result.InteractiveImage)
 		if errors.Is(err, apptask.ErrCommandConflict) {
 			return InteractiveGenerateResult{}, err
 		}
-		return InteractiveGenerateResult{}, appendErr(cmp.Or(runtime.Context().Err(), err))
+		return InteractiveGenerateResult{}, fmt.Errorf("%w: %w", ErrExecution, cmp.Or(runtime.Context().Err(), err))
 	}
 	if result.InteractiveImage == nil {
-		return InteractiveGenerateResult{}, appendErr(errors.New("image Agent returned no interactive image"))
+		return InteractiveGenerateResult{}, fmt.Errorf("%w: %w", ErrExecution, result.MissingImageError())
 	}
 	if err := runtime.Context().Err(); err != nil {
-		return InteractiveGenerateResult{}, fmt.Errorf("%w: %v", ErrExecution, err)
+		discardInteractiveImage(runtime.Workspace, result.InteractiveImage)
+		return InteractiveGenerateResult{}, fmt.Errorf("%w: %w", ErrExecution, err)
 	}
 	if err := appendSuccess(result.InteractiveImage); err != nil {
-		return InteractiveGenerateResult{}, fmt.Errorf("%w: %v", ErrExecution, err)
+		discardInteractiveImage(runtime.Workspace, result.InteractiveImage)
+		return InteractiveGenerateResult{}, fmt.Errorf("%w: %w", ErrExecution, err)
 	}
 	return InteractiveGenerateResult{Enabled: true, Image: result.InteractiveImage}, nil
+}
+
+func discardInteractiveImage(workspace string, image *imageasset.InteractiveResult) {
+	if image == nil || strings.TrimSpace(image.ImagePath) == "" || strings.TrimSpace(workspace) == "" {
+		return
+	}
+	if err := assetstore.Discard(context.Background(), workspace, image.ImagePath); err != nil {
+		slog.WarnContext(context.Background(), "[interactive-image] discard unreferenced image asset failed", "path", image.ImagePath, "error", err)
+	}
+}
+
+func hasSettledInteractiveImage(events []interactive.DisplayEvent) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if strings.TrimSpace(ev.Role) != "tool_call" || strings.TrimSpace(ev.Status) != "success" {
+			continue
+		}
+		if strings.TrimSpace(ev.Name) != interactiveImageToolName && strings.TrimSpace(ev.Content) != interactiveImageToolName {
+			continue
+		}
+		var img imageasset.InteractiveResult
+		if err := json.Unmarshal([]byte(ev.Result), &img); err == nil && strings.TrimSpace(img.ImagePath) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func interactiveImageTargetTurn(turns []interactive.TurnEvent, turnID string) (interactive.TurnEvent, int, error) {
@@ -198,10 +209,11 @@ func interactiveImageCommandProjection(events []interactive.DisplayEvent, eventI
 			return &img, true, nil
 		case "error":
 			var p struct {
-				Error string `json:"error"`
+				Message string `json:"message"`
+				Error   string `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(ev.Result), &p)
-			return nil, true, errors.New(cmp.Or(strings.TrimSpace(p.Error), "interactive image generation failed"))
+			return nil, true, errors.New(cmp.Or(strings.TrimSpace(p.Message), strings.TrimSpace(p.Error), "interactive image generation failed"))
 		}
 		return nil, false, nil
 	}

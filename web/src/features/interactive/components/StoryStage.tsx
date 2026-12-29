@@ -43,7 +43,7 @@ import { agentSubAgentSessionKey, agentViewAskID, agentViewAskInteraction, agent
 import { agentMessageDisplayText, createAgentDataMessage } from '@/lib/agent-ui-message'
 import type { ContextAnalysis, LoreItem } from '@/lib/api'
 import { analyzeInteractiveContext, getActiveInteractiveChat, getInteractiveHistoryPage, removeInteractiveContextCompaction, resolveInteractiveAsk, switchInteractiveTurnVersion, updateInteractiveTurnNarrative } from '../api'
-import { buildStoryStageCommandMenu, sanitizeStoredNarrative, uniqueStrings, visibleStoryPresentation, type BookOpeningPreset, type StoryCreateInput, type StoryStageCommandItem } from '../story-helpers'
+import { buildStoryStageCommandMenu, normalizeStoryImageSettings, sanitizeStoredNarrative, uniqueStrings, visibleStoryPresentation, type BookOpeningPreset, type StoryCreateInput, type StoryStageCommandItem } from '../story-helpers'
 import { emptyStoryStageRun, useInteractiveStore } from '../stores/interactive-store'
 import type { GamePlanningTemplate, ImagePreset, InteractiveTurnPersistedEvent, Snapshot, StorySummary, Teller } from '../types'
 import { useStorySpeech } from '../use-story-speech'
@@ -166,17 +166,22 @@ export function StoryStage({
     setStoryStageRun(stageKey, (c) => ({ ...c, liveMessages: typeof u === 'function' ? u(c.liveMessages) : u })), [setStoryStageRun, stageKey])
   const liveTurn = useLiveTurnIdentity(setStageLiveMessages), liveTurnNavigationAnchorId = `live:${stageKey}`
 
+  const imageSettings = useMemo(() => normalizeStoryImageSettings(story?.image_settings), [story?.image_settings])
   const runtime = useStoryStageRuntime({
     stageKey, storyId, branchId, input, editingTurnId: editingTurn?.id, styleScenes, streaming, branchTerminal,
     blocked: !approvalReady || (streaming && !supportsRuntimeOperation(conversationConfig.snapshot, 'queue')),
-    autoImageEnabled: imageConfigured && story?.image_settings?.mode === 'interval',
+    autoImageEnabled: imageConfigured && imageSettings.mode === 'interval',
+    autoImageIntervalTurns: imageConfigured && imageSettings.mode === 'interval' ? imageSettings.interval_turns : 0,
     stageRun, snapshot, liveTurnNavigationAnchorId, t, liveTurn, onSubmissionAccepted: speech.stop,
     onTurnPersisted: (ev, opts) => { speech.onPersisted(ev, opts); const applied = onTurnPersisted(ev, opts); return followLatestRef.current ? applied : undefined },
     onDone,
   })
   const { agentMessages, tokenUsageMessages, turnNavigationItems, turnsById } = useStoryStageMessages({
     pendingAsk: rt.pendingAsk, snapshot: displaySnapshot, rewindTurnId, liveMessages, streaming, stageKey, liveTurnNavigationAnchorId,
-    optimisticInteractiveImages: runtime.optimisticImages, belongsToStage: liveTurn.belongsToStage, renderKeyFor: liveTurn.renderKeyFor,
+    optimisticInteractiveImages: runtime.optimisticImages,
+    generatingInteractiveImageTurnId: runtime.generatingTurnId,
+    interactiveImageErrors: runtime.imageErrors,
+    belongsToStage: liveTurn.belongsToStage, renderKeyFor: liveTurn.renderKeyFor,
   })
   const cmdMenu = useMemo(() => buildStoryStageCommandMenu(menuState.skillQuery, skillCommands, { compactDescription: t('chat.command.compact.desc'), compactHint: t('chat.command.compact.hint') }), [menuState.skillQuery, skillCommands, t])
 
@@ -439,6 +444,7 @@ export function StoryStage({
                     onSwitchMessageVersion={(view, dir) => { void switchMessageVersion(view, dir) }}
                     onReadAloud={speech.configured ? (view) => { const turn = turnsById.get(view.metadata.turn_id || ''); if (turn) speech.read(turn) } : undefined}
                     onGenerateInteractiveImage={imageConfigured ? (view) => { void runtime.generateImageForTurn(view.metadata.turn_id || '', 'manual', true) } : undefined}
+                    onCancelInteractiveImage={(view) => { runtime.cancelImageGeneration(view.metadata.turn_id || '') }}
                     generatingInteractiveImageTurnId={runtime.generatingTurnId || undefined}
                     onOpenSubAgentSession={handleOpenSubAgent}
                     activeRunId={rt.operationId} activeSubAgentSessionKey={activeSubAgentKey}
