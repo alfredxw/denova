@@ -98,11 +98,8 @@ func maybeRepairV09Migration(dir, dbPath string, db *sessionDB) error {
 		return nil
 	}
 
-	if _, err := db.writer.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		slog.Warn("[agents/session] checkpoint sqlite WAL before v0.9.0 repair failed", "path", dbPath, "error", err)
-	}
 	backupDBPath := dbPath + ".pre-v0.9-repair.bak"
-	if err := backupSessionDBToPath(dbPath, backupDBPath); err != nil {
+	if err := backupSessionDBToPath(ctx, db.writer, backupDBPath); err != nil {
 		return fmt.Errorf("backup sessions.db before v0.9.0 migration repair: %w", err)
 	}
 
@@ -300,22 +297,26 @@ func findV09BackupDir(dir string) (string, bool) {
 	return "", false
 }
 
-func backupSessionDBToPath(dbPath, backupPath string) error {
+func backupSessionDBToPath(ctx context.Context, writer *sql.DB, backupPath string) error {
 	if _, err := os.Stat(backupPath); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tmpPath := backupPath + ".tmp"
-	if err := copyFileStreaming(dbPath, tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
+	// An active reader can prevent a full checkpoint. Snapshot through SQLite
+	// so committed WAL frames are included even while that reader is open.
+	tmp, err := os.CreateTemp(filepath.Dir(backupPath), ".session-backup-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, backupPath); err != nil {
-		_ = os.Remove(tmpPath)
+	defer os.Remove(tmp.Name())
+	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return nil
+	if _, err := writer.ExecContext(ctx, `VACUUM INTO ?`, tmp.Name()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), backupPath)
 }
 
 // inspectV09BackupFile streams a backup JSONL to determine whether it needs full

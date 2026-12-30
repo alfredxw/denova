@@ -26,10 +26,10 @@ import (
 
 type noopJournalReducer struct{}
 
-func (noopJournalReducer) Reset() error                     { return nil }
-func (noopJournalReducer) Restore(json.RawMessage) error    { return nil }
+func (noopJournalReducer) Reset() error                           { return nil }
+func (noopJournalReducer) Restore(json.RawMessage) error          { return nil }
 func (noopJournalReducer) Apply(conversationjournal.Record) error { return nil }
-func (noopJournalReducer) Checkpoint() (json.RawMessage, error) { return json.RawMessage(`{}`), nil }
+func (noopJournalReducer) Checkpoint() (json.RawMessage, error)   { return json.RawMessage(`{}`), nil }
 
 func appendV09JournalTx(t *testing.T, path, sessionID, generation string, txBatches ...[]any) {
 	t.Helper()
@@ -525,4 +525,26 @@ func TestRepairV0100SkipsGracefullyWhenBackupMissing(t *testing.T) {
 	_, hasVer, err := queryScalar[string](ctx, db.reader, `SELECT value FROM schema_meta WHERE key = ?`, v09MigrationVersionMetaKey)
 	mustOK(t, err)
 	check(t, !hasVer, "must not mark v0_9_migration_version when backup dir was missing")
+}
+
+func TestRepairV0100BackupIncludesCommittedWAL(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, sessionDBFilename)
+	db := must(openRawSessionDB(dir, path))(t)
+	defer db.closeNow()
+	backup := filepath.Join(dir, v09BackupDirName)
+	mustOK(t, os.Mkdir(backup, 0700))
+	_, err := db.writer.Exec("PRAGMA busy_timeout=0")
+	mustOK(t, err)
+	reader := must(db.reader.Begin())(t)
+	defer reader.Rollback()
+	var n int
+	mustOK(t, reader.QueryRow("SELECT count(*) FROM schema_meta").Scan(&n))
+	_, err = db.writer.Exec("INSERT INTO schema_meta(key,value) VALUES (?,?)", v09MigrationMetaKey, time.Now().UTC().Format(time.RFC3339Nano))
+	mustOK(t, err)
+	mustOK(t, maybeRepairV09Migration(dir, path, db))
+	snapshot := must(sql.Open("sqlite", path+".pre-v0.9-repair.bak"))(t)
+	defer snapshot.Close()
+	mustOK(t, snapshot.QueryRow("SELECT count(*) FROM schema_meta WHERE key=?", v09MigrationMetaKey).Scan(&n))
+	check(t, n == 1, "backup lost committed WAL data")
 }
