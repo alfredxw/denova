@@ -13,13 +13,13 @@ import { randomUUID } from '@/lib/uuid'
 import { ComfyUIWorkflowBrowser } from './ComfyUIWorkflowBrowser'
 import { discoverModels, fetchModelCatalog, pingImageProfile, pingModelProfile } from './api'
 import { DEFAULT_IMAGE_API_PROFILE_ID, IMAGE_API_PROTOCOLS, imageAPIEndpointDefaults, imageAPIEndpointID, imageAPIEndpointLabel, imageAPIEndpointsWithDefault, imageAPIProfileDefaults, imageAPIProfileID, imageAPIProfileLabel, imageAPIProfilesWithDefault, imageAPIProvider, newImageAPIEndpoint, newImageAPIProfile, type ImageAPIProvider } from './image-profiles'
-import { DEFAULT_MODEL_PROFILE_ID, FALLBACK_MODEL_PROTOCOLS, MODEL_PROTOCOL_ANTHROPIC_MESSAGES, MODEL_PROTOCOL_CHAT_COMPLETIONS, MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI, MODEL_PROTOCOL_RESPONSES, MODEL_PROVIDER_OPENAI_COMPATIBLE, modelEndpointID, modelEndpointLabel, modelEndpointsWithDefault, modelProfileID, modelProfileLabel, modelProfilesWithDefault } from './model-profiles'
+import { DEFAULT_MODEL_PROFILE_ID, FALLBACK_MODEL_PROTOCOLS, MODEL_PROTOCOL_ANTHROPIC_MESSAGES, MODEL_PROTOCOL_CHAT_COMPLETIONS, MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI, MODEL_PROTOCOL_RESPONSES, MODEL_PROVIDER_OPENAI_COMPATIBLE, fillModelProfileLimitsFromCatalog, modelEndpointID, modelEndpointLabel, modelEndpointsWithDefault, modelLimitsForModel, modelProfileID, modelProfileLabel, modelProfilesWithDefault } from './model-profiles'
 import { ApiKeyInput, FIELD_INHERIT_VALUE, ProfileField, SelectBox, SettingsDisclosureCard, useAbortableRequest, type SelectOption } from './settings-primitives'
 import { DECISION_ENDPOINT_FIELD_KEYS, DECISION_PROFILE_FIELD_KEYS, IMAGE_ENDPOINT_FIELD_KEYS, MODEL_ENDPOINT_FIELD_KEYS, MODEL_PROFILE_FIELD_KEYS, type SettingsFieldRequest } from './settings-sections'
 import type { DecisionEndpointSettings, DecisionProfileSettings, DecisionSettings, ImageAPIEndpointSettings, ImageAPIProfileSettings, ModelCatalog, ModelEndpointSettings, ModelInfo, ModelProfileSettings, ModelProviderPreset, Settings } from './types'
 
 const DEFAULT_CTX = 400000, MIN_CTX = 1024, MAX_CTX = 2000000, CTX_PRESETS = [200000, DEFAULT_CTX, 1000000]
-const PROVIDER_DEFAULT = '__provider_default__', NO_PROFILE = '__none__', EMPTY_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS }
+const PROVIDER_DEFAULT = '__provider_default__', NO_PROFILE = '__none__', EMPTY_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS, models: [] }
 const PROTOCOL_KEYS: Record<string, string> = { [MODEL_PROTOCOL_CHAT_COMPLETIONS]: 'settings.model.profileProtocolChatCompletions', [MODEL_PROTOCOL_RESPONSES]: 'settings.model.profileProtocolResponses', [MODEL_PROTOCOL_ANTHROPIC_MESSAGES]: 'settings.model.profileProtocolAnthropicMessages', [MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI]: 'settings.model.profileProtocolGoogleGenerativeAI' }
 const IMAGE_PROVIDERS: ImageAPIProvider[] = ['openai', 'xai', 'comfyui', 'volcengine', 'google', 'custom']
 const IMAGE_PROTOCOL_OPTS: Record<string, { aspect?: string[]; resolution?: string[]; quality?: string[]; size?: boolean; format?: boolean }> = {
@@ -75,9 +75,9 @@ function useProfileCrud<E, P extends { id?: string; model?: string }>(
   const updateEndpoint = (i: number, patch: Partial<E>) => onEndpoints(endpoints.map((x, idx) => idx === i ? { ...x, ...patch } : x))
   const updateProfile = (i: number, patch: Partial<P>) => onProfiles(profiles.map((x, idx) => idx === i ? { ...x, ...patch } : x))
   const uniqueProfileID = (base: string, skip: number, list: P[] = profiles) => uniqueID(base.trim() || fallbackBase, list.flatMap((p, i) => i === skip ? [] : [getProfileID(p)]))
-  const syncProfileModel = (i: number, model: string, selectIfEmpty = false) => {
+  const syncProfileModel = (i: number, model: string, selectIfEmpty = false, patch?: Partial<P>) => {
     const p = profiles[i], prevID = getProfileID(p), sync = !prevID || prevID === (p.model?.trim() ?? ''), nextID = sync ? uniqueProfileID(model, i) : p.id
-    updateProfile(i, { id: nextID, model } as Partial<P>)
+    updateProfile(i, { ...patch, id: nextID, model } as Partial<P>)
     if (nextID && selectIfEmpty) onDefault(nextID)
     else if (sync && prevID && selectedDefaultID === prevID && nextID !== prevID) onDefault(nextID || '')
   }
@@ -237,8 +237,8 @@ export function ModelDiscoveryPicker({ endpoint, defaultProtocol, existingModels
 }
 
 export function ModelProfilesEditor({ draft, effective, inherited, fieldRequest, setDraft }: LayeredEditorProps) {
-  const { t } = useTranslation(), [catalog, setCatalog] = useState<ModelCatalog>(EMPTY_CATALOG)
-  useEffect(() => { const r = new AbortController(); void fetchModelCatalog(r.signal).then(n => setCatalog({ providers: n.providers ?? [], protocols: n.protocols?.length ? n.protocols : FALLBACK_MODEL_PROTOCOLS }), () => undefined); return () => r.abort() }, [])
+  const { t } = useTranslation(), [catalog, setCatalog] = useState<ModelCatalog>(EMPTY_CATALOG), processedLimitProfilesRef = useRef<Set<string>>(new Set())
+  useEffect(() => { const r = new AbortController(); void fetchModelCatalog(r.signal).then(n => setCatalog({ providers: n.providers ?? [], protocols: n.protocols?.length ? n.protocols : FALLBACK_MODEL_PROTOCOLS, models: n.models ?? [] }), () => undefined); return () => r.abort() }, [])
 
   const effEps = modelEndpointsWithDefault(effective), effProfs = modelProfilesWithDefault(effective), localEps = draft.model_endpoints ?? [], localProfs = draft.model_profiles ?? []
   const hasBase = Boolean(draft.agent_models?.default?.profile_id?.trim() || draft.openai_api_key || draft.openai_base_url)
@@ -248,6 +248,10 @@ export function ModelProfilesEditor({ draft, effective, inherited, fieldRequest,
   const onDefault = (profile_id: string) => setDraft(d => ({ ...d, agent_models: { ...d.agent_models, default: { ...d.agent_models?.default, profile_id } } }))
   const onEndpoints = (model_endpoints: ModelEndpointSettings[]) => setDraft(d => ({ ...d, openai_api_key: '', openai_base_url: '', model_endpoints }))
   const onProfiles = (model_profiles: ModelProfileSettings[]) => setDraft(d => ({ ...d, openai_api_key: '', openai_base_url: '', openai_model: '', openai_context_window_tokens: null, model_profiles }))
+  useEffect(() => {
+    const result = fillModelProfileLimitsFromCatalog(profiles, catalog.models, processedLimitProfilesRef.current)
+    if (result.changed) onProfiles(result.profiles)
+  }, [catalog.models, onProfiles, profiles])
 
   const conns = new Map([...effEps, ...endpoints].map(e => [modelEndpointID(e), e]))
   const profileOptions = Array.from(new Map([...effProfs, ...profiles].flatMap(p => {
@@ -271,7 +275,13 @@ export function ModelProfilesEditor({ draft, effective, inherited, fieldRequest,
   }
   const addModels = (ep: ModelEndpointSettings, models: ModelInfo[]) => {
     const next = [...profiles]
-    for (const m of models) next.push({ id: uniqueProfileID(m.id, -1, next), name: m.display_name && m.display_name !== m.id ? m.display_name : undefined, endpoint_id: modelEndpointID(ep), model: m.id, context_window_tokens: DEFAULT_CTX })
+    for (const m of models) next.push({
+      id: uniqueProfileID(m.id, -1, next),
+      name: m.display_name && m.display_name !== m.id ? m.display_name : undefined,
+      endpoint_id: modelEndpointID(ep),
+      model: m.id,
+      ...modelLimitsForModel(m.id, m, catalog.models),
+    })
     onProfiles(next); if (profileOptions.length === 0 && models.length > 0) onDefault(modelProfileID(next[profiles.length]))
   }
 
@@ -309,7 +319,7 @@ export function ModelProfilesEditor({ draft, effective, inherited, fieldRequest,
         }
       }}
       getProfileCard={(ep, _, p, index) => {
-        const title = modelProfileLabel(p) || t('settings.model.profileUntitled'), defaultProto = catalog.providers.find(pr => pr.id === ep.provider)?.default_protocol, onModel = (m: string) => syncProfileModel(index, m, profileOptions.length === 0)
+        const title = modelProfileLabel(p) || t('settings.model.profileUntitled'), defaultProto = catalog.providers.find(pr => pr.id === ep.provider)?.default_protocol, onModel = (m: string, discovered?: ModelInfo) => syncProfileModel(index, m, profileOptions.length === 0, modelLimitsForModel(m, discovered, catalog.models))
         return {
           isDefault: modelProfileID(p) === selectedDefaultID, title, subtitle: profileSummary(p.model?.trim() ?? '', modelEndpointLabel(ep), title, t('settings.model.profileModelMissing')),
           defaultOpen: !p.model?.trim(), reveal: p === searchProfile ? fieldRequest : undefined, enabled: p.enabled, onToggle: enabled => updateProfile(index, { enabled }), onDelete: () => removeProfile(index), showSettingsHeading: true,
@@ -319,7 +329,7 @@ export function ModelProfilesEditor({ draft, effective, inherited, fieldRequest,
                 <div className="flex min-w-0 gap-1">
                   <Input value={p.model ?? ''} placeholder={t('settings.model.profileModelPlaceholder')} onChange={e => onModel(e.target.value)} className="min-w-0 flex-1" />
                   <DiscoveryPopover endpoint={ep} profile={p} defaultProtocol={defaultProto} selectedIds={new Set([(p.model ?? '').trim()])} contentClassName="w-[min(24rem,calc(100vw-1rem))] gap-1 p-1"
-                    onSelect={(m, close) => { onModel(m.id); close() }}
+                    onSelect={(m, close) => { onModel(m.id, m); close() }}
                     trigger={(loading, avail) => { const label = t(avail ? 'settings.model.discoveryAction' : 'settings.model.discoveryUnsupported'); return <Button type="button" variant="outline" size="icon-sm" disabled={!avail} aria-label={label} title={label} className="shrink-0">{loading ? <Loader2 className="animate-spin" /> : <ChevronDown />}</Button> }} />
                 </div>
               </ProfileField>

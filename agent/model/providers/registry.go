@@ -33,9 +33,11 @@ type ProtocolAdapter interface {
 }
 
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	OwnedBy     string `json:"owned_by,omitempty"`
+	ID                  string `json:"id"`
+	DisplayName         string `json:"display_name,omitempty"`
+	OwnedBy             string `json:"owned_by,omitempty"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"`
+	MaxOutputTokens     int    `json:"max_output_tokens,omitempty"`
 }
 
 type ModelListingAdapter interface {
@@ -45,8 +47,9 @@ type ModelListingAdapter interface {
 var ErrModelListingUnsupported = errors.New("model listing is not supported by this protocol")
 
 type Catalog struct {
-	Providers []ProviderPreset `json:"providers"`
-	Protocols []ProtocolID     `json:"protocols"`
+	Providers []ProviderPreset   `json:"providers"`
+	Protocols []ProtocolID       `json:"protocols"`
+	Models    []ModelLimitPreset `json:"models"`
 }
 
 type Registry struct {
@@ -114,7 +117,7 @@ func (r *Registry) Catalog() Catalog {
 	if r == nil {
 		return Catalog{}
 	}
-	result := Catalog{Providers: make([]ProviderPreset, 0, len(r.presets)), Protocols: make([]ProtocolID, 0, len(r.protocols))}
+	result := Catalog{Providers: make([]ProviderPreset, 0, len(r.presets)), Protocols: make([]ProtocolID, 0, len(r.protocols)), Models: KnownModelLimits()}
 	for _, preset := range r.presets {
 		clone := preset
 		clone.Endpoints = make(map[ProtocolID]EndpointPreset, len(preset.Endpoints))

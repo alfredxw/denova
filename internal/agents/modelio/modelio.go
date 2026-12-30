@@ -21,8 +21,18 @@ import (
 )
 
 type Catalog struct {
-	Providers []ProviderPreset `json:"providers"`
-	Protocols []string         `json:"protocols"`
+	Providers []ProviderPreset   `json:"providers"`
+	Protocols []string           `json:"protocols"`
+	Models    []ModelLimitPreset `json:"models"`
+}
+
+// ModelLimitPreset is the settings-visible projection of one official model
+// limits catalog entry.
+type ModelLimitPreset struct {
+	ID                  string `json:"id"`
+	DisplayName         string `json:"display_name"`
+	ContextWindowTokens int    `json:"context_window_tokens"`
+	MaxOutputTokens     int    `json:"max_output_tokens"`
 }
 
 type ProviderPreset struct {
@@ -115,9 +125,18 @@ func (r *Runtime) Catalog() (Catalog, error) {
 	out := Catalog{
 		Providers: make([]ProviderPreset, 0, len(src.Providers)),
 		Protocols: make([]string, 0, len(src.Protocols)),
+		Models:    make([]ModelLimitPreset, 0, len(src.Models)),
 	}
 	for _, p := range src.Protocols {
 		out.Protocols = append(out.Protocols, string(p))
+	}
+	for _, model := range src.Models {
+		out.Models = append(out.Models, ModelLimitPreset{
+			ID:                  model.ID,
+			DisplayName:         model.DisplayName,
+			ContextWindowTokens: model.ContextWindowTokens,
+			MaxOutputTokens:     model.MaxOutputTokens,
+		})
 	}
 	for _, preset := range src.Providers {
 		endpoints := make(map[string]EndpointPreset, len(preset.Endpoints))
