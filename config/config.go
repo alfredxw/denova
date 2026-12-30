@@ -888,6 +888,9 @@ func ApplySettingsMergePatch(existing Settings, changes json.RawMessage) (next S
 	if err = next.Market.Validate(); err != nil {
 		return Settings{}, err
 	}
+	if patch.Speech != nil && !ValidSpeechProvider(patch.Speech.Provider) {
+		return Settings{}, fmt.Errorf("%w: invalid speech provider", ErrInvalidSettingsPatch)
+	}
 	switch {
 	case !slices.Contains([]string{"", "light", "dark"}, next.InteractiveStageTheme):
 		return Settings{}, fmt.Errorf("%w: invalid stage theme %q", ErrInvalidSettingsPatch, next.InteractiveStageTheme)
@@ -975,6 +978,10 @@ func sanitizeAndMigrateSettings(s Settings) (Settings, bool) {
 	s.SubAgents, s.CustomAgents = SanitizeSubAgents(s.SubAgents), SanitizeCustomAgents(s.CustomAgents)
 	if s.DefaultImageAgentID != nil {
 		s.DefaultImageAgentID = new(NormalizeCustomAgentID(*s.DefaultImageAgentID))
+	}
+	if s.Speech != nil {
+		speech := NormalizeSpeechSettings(*s.Speech)
+		s.Speech = &speech
 	}
 	return s, migrated
 }

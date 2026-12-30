@@ -6,7 +6,8 @@ import { queryClient } from '@/lib/query-client'
 import type { SettingsPatch } from './merge-patch'
 import { GLOBAL_SETTINGS_TARGET, projectSettingsTarget, settingsQueryKeys, settingsQueryOptions, type SettingsTarget } from './query'
 import type {
-  ComfyUIWorkflowCatalog, ComfyUIWorkflowSnapshot, ImageAPIEndpointSettings, ImageAPIProfileSettings, ImagePingResult,
+  ComfyUIWorkflowCatalog, ComfyUIWorkflowSnapshot, DecisionEndpointSettings, DecisionPingResult, DecisionProfileSettings,
+  ImageAPIEndpointSettings, ImageAPIProfileSettings, ImagePingResult,
   LayeredSettings, ModelCatalog, ModelDiscoveryResult, ModelEndpointSettings, ModelPingResult, ModelProfileSettings,
   SettingsLayer, UpdateApplyResult, UpdateCheckResult, UpdateInstallResult, UpdateNotesRange, UpdateNotesResult,
   UpdateStatus, WebAccessSettings, WebSearchTestResult,
@@ -96,6 +97,7 @@ export const fetchModelCatalog = (signal?: AbortSignal): Promise<ModelCatalog> =
 export const discoverModels = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelDiscoveryResult>('/api/models/discover', { endpoint, profile }, signal, 60_000)
 export const pingModelProfile = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelPingResult>('/api/models/ping', { endpoint, profile }, signal, 60_000)
 export const pingImageProfile = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ImagePingResult>('/api/images/ping', { endpoint, profile }, signal, 60_000)
+export const pingDecisionProfile = (endpoint: DecisionEndpointSettings, profile: DecisionProfileSettings, signal?: AbortSignal) => postJSON<DecisionPingResult>('/api/decision/ping', { endpoint, profile }, signal, 60_000)
 export const uploadUpdate = (file: File): Promise<UpdateInstallResult> => { const body = new FormData(); body.append('file', file); return requestJSON('/api/update/upload', { method: 'POST', body, timeoutMs: 0 }) }
 export const discoverComfyUIWorkflows = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ComfyUIWorkflowCatalog>('/api/images/comfyui/workflows/discover', { endpoint, profile }, signal, 60_000)
 export const loadComfyUIWorkflow = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, path: string, signal?: AbortSignal) => postJSON<ComfyUIWorkflowSnapshot>('/api/images/comfyui/workflows/load', { endpoint, profile, path }, signal, 60_000)

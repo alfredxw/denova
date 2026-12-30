@@ -11,6 +11,10 @@ import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
 import { ComfyUIWorkflowBrowser } from './ComfyUIWorkflowBrowser'
+import { decisionModelDiscoveryFilter, imageModelDiscoveryFilter, isBailianTokenPlanURL } from './bailian-model-discovery'
+import { DecisionProfilePingButton } from './DecisionProfilePingButton'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
+import { bailianSystemOneURL, DEFAULT_DECISION_MODEL } from './decision-template'
 import { discoverModels, fetchModelCatalog, pingImageProfile, pingModelProfile } from './api'
 import { DEFAULT_IMAGE_API_PROFILE_ID, IMAGE_API_PROTOCOLS, imageAPIEndpointDefaults, imageAPIEndpointID, imageAPIEndpointLabel, imageAPIEndpointsWithDefault, imageAPIProfileDefaults, imageAPIProfileID, imageAPIProfileLabel, imageAPIProfilesWithDefault, imageAPIProvider, newImageAPIEndpoint, newImageAPIProfile, type ImageAPIProvider } from './image-profiles'
 import { DEFAULT_MODEL_PROFILE_ID, FALLBACK_MODEL_PROTOCOLS, MODEL_PROTOCOL_ANTHROPIC_MESSAGES, MODEL_PROTOCOL_CHAT_COMPLETIONS, MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI, MODEL_PROTOCOL_RESPONSES, MODEL_PROVIDER_OPENAI_COMPATIBLE, modelEndpointID, modelEndpointLabel, modelEndpointsWithDefault, modelProfileID, modelProfileLabel, modelProfilesWithDefault } from './model-profiles'
@@ -21,11 +25,13 @@ import type { DecisionEndpointSettings, DecisionProfileSettings, DecisionSetting
 const DEFAULT_CTX = 400000, MIN_CTX = 1024, MAX_CTX = 2000000, CTX_PRESETS = [200000, DEFAULT_CTX, 1000000]
 const PROVIDER_DEFAULT = '__provider_default__', NO_PROFILE = '__none__', EMPTY_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS }
 const PROTOCOL_KEYS: Record<string, string> = { [MODEL_PROTOCOL_CHAT_COMPLETIONS]: 'settings.model.profileProtocolChatCompletions', [MODEL_PROTOCOL_RESPONSES]: 'settings.model.profileProtocolResponses', [MODEL_PROTOCOL_ANTHROPIC_MESSAGES]: 'settings.model.profileProtocolAnthropicMessages', [MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI]: 'settings.model.profileProtocolGoogleGenerativeAI' }
-const IMAGE_PROVIDERS: ImageAPIProvider[] = ['openai', 'xai', 'comfyui', 'volcengine', 'google', 'custom']
+const IMAGE_PROVIDERS: ImageAPIProvider[] = ['openai', 'xai', 'comfyui', 'volcengine', 'google', 'bailian', 'custom']
+const BAILIAN_IMAGE_PROTOCOLS = ['bailian-openai-images', 'bailian-multimodal-images'] as const
 const IMAGE_PROTOCOL_OPTS: Record<string, { aspect?: string[]; resolution?: string[]; quality?: string[]; size?: boolean; format?: boolean }> = {
   'xai-images': { aspect: ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', '2:1', '1:2', '19.5:9', '9:19.5', '20:9', '9:20'], resolution: ['1k', '2k'], quality: ['medium', 'low'] },
   'gemini-images': { aspect: ['1:1', '1:4', '1:8', '2:3', '3:2', '3:4', '4:1', '4:3', '4:5', '5:4', '8:1', '9:16', '16:9', '21:9'], resolution: ['512', '1K', '2K', '4K'] },
   'ark-images': { resolution: ['1K', '2K', '4K'], format: true }, 'openai-images': { quality: ['auto', 'high', 'medium', 'low', 'standard', 'hd'], size: true, format: true }, 'comfyui-workflow': { size: true },
+  'bailian-openai-images': { size: true }, 'bailian-multimodal-images': { size: true },
 }
 const normalizeURL = (v?: string) => v?.trim().toLowerCase().replace(/\/+$/, '') ?? ''
 const uniqueID = (base: string, values: string[]) => {
@@ -159,7 +165,13 @@ function ProfilePingButton<E, P, R>({ endpoint, profile, onPing, prefix, formatS
   const ping = async () => {
     const c = req.start(); setState({ status: 'loading' })
     try { const result = await onPing(endpoint, profile, c.signal); if (req.clearIfCurrent(c)) setState({ status: 'success', result }) }
-    catch (e) { if (!c.signal.aborted && req.clearIfCurrent(c)) setState({ status: 'error', message: e instanceof Error ? e.message : String(e) }) }
+    catch (e) {
+      if (!c.signal.aborted && req.clearIfCurrent(c)) {
+        const message = e instanceof Error ? e.message : String(e)
+        const key = message.match(/bailian\.error\.[A-Za-z]+/)?.[0]
+        setState({ status: 'error', message: key ? t(key) : message })
+      }
+    }
   }
   return (
     <div className="flex min-w-0 flex-col gap-1.5 sm:flex-row sm:items-center">
@@ -376,8 +388,8 @@ function ContextWindowInput({ value, onChange }: { value: number; onChange: (val
   )
 }
 
-const imageProviderLabel = (p: ImageAPIProvider, t: (k: string) => string) => p === 'volcengine' ? t('settings.imageApi.providerVolcengine') : p === 'custom' ? t('settings.imageApi.providerCustom') : { openai: 'OpenAI', xai: 'xAI / Grok', comfyui: 'ComfyUI', google: 'Google Gemini' }[p]
-const imageProtocolLabel = (p: string, t: (k: string) => string) => p === 'ark-images' ? t('settings.imageApi.protocolArk') : ({ 'openai-images': 'OpenAI Images API', 'xai-images': 'xAI Images API', 'gemini-images': 'Gemini generateContent', 'comfyui-workflow': 'ComfyUI Workflow API' } as Record<string, string>)[p] ?? p
+const imageProviderLabel = (p: ImageAPIProvider, t: (k: string) => string) => p === 'volcengine' ? t('settings.imageApi.providerVolcengine') : p === 'custom' ? t('settings.imageApi.providerCustom') : p === 'bailian' ? t('settings.imageApi.providerBailian') : { openai: 'OpenAI', xai: 'xAI / Grok', comfyui: 'ComfyUI', google: 'Google Gemini' }[p]
+const imageProtocolLabel = (p: string, t: (k: string) => string) => p === 'ark-images' ? t('settings.imageApi.protocolArk') : p === 'bailian-openai-images' ? t('settings.imageApi.protocolBailianOpenAI') : p === 'bailian-multimodal-images' ? t('settings.imageApi.protocolBailianMultimodal') : ({ 'openai-images': 'OpenAI Images API', 'xai-images': 'xAI Images API', 'gemini-images': 'Gemini generateContent', 'comfyui-workflow': 'ComfyUI Workflow API' } as Record<string, string>)[p] ?? p
 const imageProfileFieldKeys = (protocol: string) => {
   const o = IMAGE_PROTOCOL_OPTS[protocol] ?? {}
   return ['settings.imageApi.profileAliasLabel', 'settings.imageApi.promptGuide', ...(protocol !== 'comfyui-workflow' ? ['settings.imageApi.profileModelLabel'] : []), ...(o.size ? ['settings.imageApi.defaultSize'] : []), ...(o.aspect ? ['settings.imageApi.defaultAspectRatio'] : []), ...(o.resolution ? ['settings.imageApi.defaultResolution'] : []), ...(o.quality ? ['settings.imageApi.defaultQuality'] : []), ...(o.format ? ['settings.imageApi.defaultOutputFormat'] : [])]
@@ -400,7 +412,7 @@ export function ImageAPIProfilesEditor({ draft, effective, inherited, fieldReque
   const fk = fieldRequest?.fieldKey || '', endpointSearch = IMAGE_ENDPOINT_FIELD_KEYS.includes(fk)
   const searchEpIdx = endpoints.findIndex(e => {
     const provider = imageAPIProvider(e.provider)
-    return endpointSearch ? (fk === 'settings.imageApi.protocol' ? provider === 'custom' : fk !== 'settings.imageApi.profileKeyLabel' || provider !== 'comfyui')
+    return endpointSearch ? (fk === 'settings.imageApi.protocol' ? provider === 'custom' || provider === 'bailian' : fk !== 'settings.imageApi.profileKeyLabel' || provider !== 'comfyui')
       : imageProfileFieldKeys(e.protocol || imageAPIEndpointDefaults(provider).protocol || 'openai-images').includes(fk) && profiles.some(p => p.endpoint_id?.trim() === imageAPIEndpointID(e))
   })
 
@@ -415,13 +427,13 @@ export function ImageAPIProfilesEditor({ draft, effective, inherited, fieldReque
         return {
           title: imageAPIEndpointLabel(ep), route: ep.base_url?.trim() || imageProviderLabel(provider, t), defaultOpen: !ep.base_url?.trim() || children.length === 0,
           reveal: i === searchEpIdx ? fieldRequest : undefined, onDelete: () => onEndpoints(endpoints.filter((_, idx) => idx !== i)), showSettingsHeading: true,
-          modelsActions: <Button type="button" variant="outline" size="sm" onClick={() => { const p = newImageAPIProfile(provider, epID); p.id = uniqueProfileID(p.model || `${provider}-image`, -1); p.model = ''; onProfiles([...profiles, p]) }}><Plus data-icon="inline-start" />{t('settings.imageApi.addProfile')}</Button>,
+          modelsActions: <Button type="button" variant="outline" size="sm" onClick={() => { const p = newImageAPIProfile(provider, epID, protocol); p.id = uniqueProfileID(p.model || `${provider}-image`, -1); p.model = ''; onProfiles([...profiles, p]) }}><Plus data-icon="inline-start" />{t('settings.imageApi.addProfile')}</Button>,
           fields: (
             <>
               <ProfileInput label={t('settings.imageApi.endpointAliasLabel')} className="md:col-span-3" value={ep.name} placeholder={t('settings.imageApi.endpointAliasPlaceholder')} onChange={name => updateEndpoint(i, { name })} />
               <ProfileSelect label={t('settings.imageApi.provider')} className="md:col-span-3" value={provider} options={IMAGE_PROVIDERS.map(p => ({ value: p, label: imageProviderLabel(p, t) }))} onChange={v => onEndpoints(endpoints.map((x, idx) => idx === i ? { id: x.id, name: x.name, ...newImageAPIEndpoint(v as ImageAPIProvider) } : x))} />
-              {provider === 'custom' && <ProfileSelect label={t('settings.imageApi.protocol')} className="md:col-span-3" value={protocol} options={IMAGE_API_PROTOCOLS.map(p => ({ value: p, label: imageProtocolLabel(p, t) }))} onChange={v => updateEndpoint(i, { protocol: v })} />}
-              <ProfileInput label={t('common.baseUrl')} className={provider === 'custom' ? 'md:col-span-3' : 'md:col-span-6'} value={ep.base_url} placeholder={defaults.base_url || t('settings.imageApi.baseUrlPlaceholder')} onChange={base_url => updateEndpoint(i, { base_url })} />
+              {(provider === 'custom' || provider === 'bailian') && <ProfileSelect label={t('settings.imageApi.protocol')} className="md:col-span-3" value={protocol} options={(provider === 'bailian' ? BAILIAN_IMAGE_PROTOCOLS : IMAGE_API_PROTOCOLS).map(p => ({ value: p, label: imageProtocolLabel(p, t) }))} onChange={v => updateEndpoint(i, { protocol: v })} />}
+              <ProfileInput label={t('common.baseUrl')} className={provider === 'custom' || provider === 'bailian' ? 'md:col-span-3' : 'md:col-span-6'} value={ep.base_url} placeholder={defaults.base_url || t('settings.imageApi.baseUrlPlaceholder')} onChange={base_url => updateEndpoint(i, { base_url })} />
               {provider !== 'comfyui' && <ProfileField label={t('settings.imageApi.profileKeyLabel')} className="md:col-span-6"><ApiKeyInput label={t('settings.imageApi.profileKeyLabel')} value={ep.api_key ?? ''} placeholder={t('settings.imageApi.profileKeyInheritPlaceholder')} onChange={api_key => updateEndpoint(i, { api_key })} /></ProfileField>}
             </>
           ),
@@ -429,7 +441,7 @@ export function ImageAPIProfilesEditor({ draft, effective, inherited, fieldReque
       }}
       getProfileCard={(ep, epIndex, p, index, childIndex) => {
         const provider = imageAPIProvider(ep.provider), protocol = ep.protocol || imageAPIEndpointDefaults(provider).protocol || 'openai-images'
-        const defaults = imageAPIProfileDefaults(provider), usesComfyUI = protocol === 'comfyui-workflow', title = imageAPIProfileLabel(p) || t('settings.imageApi.profileUntitled'), opts = IMAGE_PROTOCOL_OPTS[protocol] ?? {}
+        const defaults = imageAPIProfileDefaults(provider, protocol), usesComfyUI = protocol === 'comfyui-workflow', title = imageAPIProfileLabel(p) || t('settings.imageApi.profileUntitled'), opts = IMAGE_PROTOCOL_OPTS[protocol] ?? {}
         const optRows: Array<[keyof ImageAPIProfileSettings, string, string[] | undefined]> = [
           ['default_aspect_ratio', 'settings.imageApi.defaultAspectRatio', opts.aspect], ['default_resolution', 'settings.imageApi.defaultResolution', opts.resolution],
           ['default_quality', 'settings.imageApi.defaultQuality', opts.quality], ['default_output_format', 'settings.imageApi.defaultOutputFormat', opts.format ? ['png', 'jpeg', 'webp'] : undefined],
@@ -440,7 +452,7 @@ export function ImageAPIProfilesEditor({ draft, effective, inherited, fieldReque
           onDelete: () => removeProfile(index), showSettingsHeading: true,
           fields: (
             <>
-              {!usesComfyUI && <ProfileInput label={t('settings.imageApi.profileModelLabel')} className="md:col-span-8" value={p.model} placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')} onChange={m => syncProfileModel(index, m)} />}
+              {!usesComfyUI && <ProfileField label={t('settings.imageApi.profileModelLabel')} className="md:col-span-8"><ProviderModelDiscoveryInput value={p.model ?? ''} placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')} onChange={m => syncProfileModel(index, m)} enabled={provider === 'bailian'} baseURL={ep.base_url?.trim() || ''} apiKey={ep.api_key} filter={imageModelDiscoveryFilter} /></ProfileField>}
               <ProfileInput label={t('settings.imageApi.profileAliasLabel')} className={usesComfyUI ? 'md:col-span-12' : 'md:col-span-4'} value={p.name} placeholder={t('settings.imageApi.profileAliasPlaceholder')} onChange={name => updateProfile(index, { name })} />
               {usesComfyUI && <ComfyUIWorkflowBrowser endpoint={ep} profile={p} onChange={comfyui => updateProfile(index, { comfyui })} />}
               {opts.size && <ProfileInput label={t('settings.imageApi.defaultSize')} className="md:col-span-3" value={p.default_size} placeholder={defaults.default_size || t('settings.imageApi.providerDefault')} onChange={default_size => updateProfile(index, { default_size })} />}
@@ -468,6 +480,32 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: { valu
   const change = <K extends keyof DecisionSettings>(k: K, next: DecisionSettings[K]) => onChange({ ...value, [k]: next })
   const updateEndpoint = (eid: string, patch: Partial<DecisionEndpointSettings>) => change('endpoints', endpoints.map(e => e.id === eid ? { ...e, ...patch } : e))
   const updateProfile = (pid: string, patch: Partial<DecisionProfileSettings>) => change('profiles', profiles.map(p => p.id === pid ? { ...p, ...patch } : p))
+  const setEndpointService = (endpoint: DecisionEndpointSettings, service: string) => {
+    if (service === 'bailian') {
+      const endpointProfiles = profiles.filter(profile => profile.endpoint_id === endpoint.id)
+      let nextProfiles = profiles
+      let nextDefault = value.default_profile_id
+      if (endpointProfiles.length === 0) {
+        const profile: DecisionProfileSettings = { id: randomUUID(), name: '', endpoint_id: endpoint.id, model: DEFAULT_DECISION_MODEL }
+        nextProfiles = [...profiles, profile]
+        nextDefault = nextDefault || profile.id
+      }
+      onChange({
+        ...value,
+        endpoints: endpoints.map(candidate => candidate.id === endpoint.id ? {
+          ...candidate,
+          name: candidate.name.trim() || t('settings.decision.templateBailian'),
+          endpoint: bailianSystemOneURL(),
+        } : candidate),
+        profiles: nextProfiles,
+        default_profile_id: nextDefault,
+      })
+      return
+    }
+    if (isBailianTokenPlanURL(endpoint.endpoint)) {
+      change('endpoints', endpoints.map(candidate => candidate.id === endpoint.id ? { ...candidate, endpoint: '' } : candidate))
+    }
+  }
   const epLabel = (e: DecisionEndpointSettings) => e.name.trim() || t('settings.model.endpointUntitled'), profLabel = (p: DecisionProfileSettings) => p.name.trim() || p.model.trim() || t('settings.decision.profileUntitled')
   const configured = selectedProfile?.enabled !== false && Boolean(selectedProfile?.model.trim()) && selectedEndpoint?.enabled !== false && validDecisionURL(selectedEndpoint?.endpoint ?? '')
   const searchProfile = selectedProfile ?? profiles[0], searchEndpointID = endpoints.find(e => e.id === searchProfile?.endpoint_id)?.id ?? endpoints[0]?.id
@@ -500,6 +538,10 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: { valu
               modelsActions: <Button type="button" variant="outline" size="sm" onClick={() => { const p: DecisionProfileSettings = { id: randomUUID(), name: '', endpoint_id: ep.id, model: '' }; onChange({ ...value, profiles: [...profiles, p], default_profile_id: profiles.length === 0 ? p.id : value.default_profile_id }) }}><Plus data-icon="inline-start" />{t('settings.decision.addProfile')}</Button>,
               fields: (
                 <>
+                  <Field className="md:col-span-2">
+                    <FieldLabel htmlFor={`${epID}-service`}>{t('settings.decision.serviceType')}</FieldLabel>
+                    <SelectBox id={`${epID}-service`} value={isBailianTokenPlanURL(ep.endpoint) ? 'bailian' : 'custom'} onValueChange={service => setEndpointService(ep, service)} options={[{ value: 'custom', label: t('settings.decision.serviceCustom') }, { value: 'bailian', label: t('settings.decision.templateBailian') }]} />
+                  </Field>
                   <LabeledInput id={`${epID}-name`} label={t('settings.model.endpointAliasLabel')} value={ep.name} placeholder={t('settings.model.endpointAliasPlaceholder')} onChange={name => updateEndpoint(ep.id, { name })} />
                   <Field><FieldLabel>{t('settings.decision.apiKey')}</FieldLabel><ApiKeyInput label={t('settings.decision.apiKey')} value={ep.api_key} placeholder="" onChange={api_key => updateEndpoint(ep.id, { api_key })} /></Field>
                   <LabeledInput id={`${epID}-url`} label={t('settings.decision.endpoint')} value={ep.endpoint} placeholder="https://api.typesafe.ai/v1/systemone" invalid={!valid} className="md:col-span-2" onChange={endpoint => updateEndpoint(ep.id, { endpoint })}>
@@ -510,15 +552,33 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: { valu
               ),
             }
           }}
-          getProfileCard={(_, __, p, ___, idx) => {
-            const pid = `${id}-${p.id}`
+          getProfileCard={(dep, __, p, ___, idx) => {
+            const pid = `${id}-${p.id}`, discoveryEnabled = isBailianTokenPlanURL(dep.endpoint)
             return {
               isDefault: p.id === value.default_profile_id, badge: p.id === value.default_profile_id ? t('settings.model.defaultProfileName') : t('settings.decision.profileName', { index: idx + 1 }),
               title: profLabel(p), subtitle: p.model || t('settings.model.profileModelMissing'), defaultOpen: !p.model.trim(), reveal: revealProfile && p.id === searchProfile?.id ? fieldRequest : undefined,
               enabled: p.enabled, onToggle: enabled => updateProfile(p.id, { enabled }), deleteLabel: t('settings.decision.deleteProfile'),
               onDelete: () => onChange({ ...value, profiles: profiles.filter(c => c.id !== p.id), default_profile_id: value.default_profile_id === p.id ? '' : value.default_profile_id }),
               fieldsClassName: 'grid gap-3 p-2.5 md:grid-cols-2',
-              fields: <><LabeledInput id={`${pid}-model`} label={t('settings.decision.model')} value={p.model} placeholder="jev-latest" onChange={model => updateProfile(p.id, { model })} /><LabeledInput id={`${pid}-name`} label={t('settings.model.profileAliasLabel')} value={p.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={name => updateProfile(p.id, { name })} /></>,
+              fields: (
+                <>
+                  <Field>
+                    <FieldLabel htmlFor={`${pid}-model`}>{t('settings.decision.model')}</FieldLabel>
+                    <ProviderModelDiscoveryInput
+                      id={`${pid}-model`}
+                      value={p.model}
+                      placeholder={t('settings.decision.defaultModel')}
+                      onChange={model => updateProfile(p.id, { model })}
+                      enabled={discoveryEnabled}
+                      baseURL={dep.endpoint}
+                      apiKey={dep.api_key}
+                      filter={decisionModelDiscoveryFilter}
+                    />
+                  </Field>
+                  <LabeledInput id={`${pid}-name`} label={t('settings.model.profileAliasLabel')} value={p.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={name => updateProfile(p.id, { name })} />
+                </>
+              ),
+              footer: <DecisionProfilePingButton endpoint={dep} profile={p} />,
             }
           }} />
       </div>

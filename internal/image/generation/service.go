@@ -117,28 +117,37 @@ func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Con
 }
 
 var (
-	ErrPromptRequired        = errors.New("image prompt is required")
-	ErrUnsupportedImageInput = errors.New("image input is unsupported by this protocol")
-	errUnsupportedProtocol   = errors.New("unsupported image protocol")
-	errImageCountOutOfRange  = errors.New("image count must be between 1 and 10")
-	errImageDataMissing      = errors.New("image provider returned no image data")
+	ErrPromptRequired          = errors.New("image prompt is required")
+	ErrUnsupportedImageInput   = errors.New("image input is unsupported by this protocol")
+	ErrUnsupportedProtocol     = errors.New("unsupported image protocol")
+	ErrImageCountOutOfRange    = errors.New("image count must be between 1 and 10")
+	ErrImageDataMissing        = errors.New("image provider returned no image data")
+	errUnsupportedProtocol     = ErrUnsupportedProtocol
+	errImageCountOutOfRange    = ErrImageCountOutOfRange
+	errImageDataMissing        = ErrImageDataMissing
 
 	xaiAspectRatios    = []string{"1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "2:1", "1:2", "19.5:9", "9:19.5", "20:9", "9:20"}
 	geminiAspectRatios = []string{"1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"}
 )
 
 type GenerateRequest struct {
-	Images       []InputImage `json:"-"`
-	Mask         *InputImage  `json:"-"`
-	Selection    *ImageRegion `json:"-"`
-	ProfileID    string       `json:"profile_id,omitempty"`
-	Prompt       string       `json:"prompt"`
-	N            int          `json:"n,omitempty"`
-	Size         string       `json:"size,omitempty"`
-	AspectRatio  string       `json:"aspect_ratio,omitempty"`
-	Resolution   string       `json:"resolution,omitempty"`
-	Quality      string       `json:"quality,omitempty"`
-	OutputFormat string       `json:"output_format,omitempty"`
+	Images           []InputImage `json:"-"`
+	Mask             *InputImage  `json:"-"`
+	Selection        *ImageRegion `json:"-"`
+	ProfileID        string       `json:"profile_id,omitempty"`
+	Prompt           string       `json:"prompt"`
+	N                int          `json:"n,omitempty"`
+	Size             string       `json:"size,omitempty"`
+	AspectRatio      string       `json:"aspect_ratio,omitempty"`
+	Resolution       string       `json:"resolution,omitempty"`
+	Quality          string       `json:"quality,omitempty"`
+	OutputFormat     string       `json:"output_format,omitempty"`
+	NegativePrompt   string       `json:"negative_prompt,omitempty"`
+	Seed             *int64       `json:"seed,omitempty"`
+	PromptExtend     *bool        `json:"prompt_extend,omitempty"`
+	ThinkingMode     *bool        `json:"thinking_mode,omitempty"`
+	Watermark        *bool        `json:"watermark,omitempty"`
+	EnableSequential *bool        `json:"enable_sequential,omitempty"`
 }
 
 type Result struct {
@@ -201,7 +210,26 @@ func (s *Service) Generate(ctx context.Context, cfg *config.Config, req Generate
 	req.Resolution = cmp.Or(strings.TrimSpace(req.Resolution), strings.TrimSpace(profile.Resolution))
 	req.Quality = strings.ToLower(cmp.Or(strings.TrimSpace(req.Quality), strings.TrimSpace(profile.Quality)))
 	req.OutputFormat = cmp.Or(strings.TrimSpace(req.OutputFormat), strings.TrimSpace(profile.OutputFormat))
-	if strings.EqualFold(req.Size, "auto") {
+	if req.NegativePrompt == "" {
+		req.NegativePrompt = profile.NegativePrompt
+	}
+	if req.Seed == nil {
+		req.Seed = profile.Seed
+	}
+	if req.PromptExtend == nil {
+		req.PromptExtend = profile.PromptExtend
+	}
+	if req.ThinkingMode == nil {
+		req.ThinkingMode = profile.ThinkingMode
+	}
+	if req.Watermark == nil {
+		req.Watermark = profile.Watermark
+	}
+	if req.EnableSequential == nil {
+		req.EnableSequential = profile.EnableSequential
+	}
+	preserveAutoSize := profile.Protocol == config.ImageProtocolBailianOpenAI || profile.Protocol == config.ImageProtocolBailianMultimodal
+	if !preserveAutoSize && strings.EqualFold(req.Size, "auto") {
 		req.Size = ""
 	}
 	if req.AspectRatio == "auto" {
@@ -251,6 +279,10 @@ func (s *Service) generateProtocol(ctx context.Context, profile config.ResolvedI
 		return generateGemini(ctx, c, profile, req)
 	case config.ImageProtocolComfyUI:
 		return NewComfyUIAdapter(c).generate(ctx, profile, req)
+	case config.ImageProtocolBailianOpenAI:
+		return NewBailianMultimodalAdapter(c).Generate(ctx, profile, req)
+	case config.ImageProtocolBailianMultimodal:
+		return NewBailianMultimodalAdapter(c).Generate(ctx, profile, req)
 	default:
 		return Result{}, fmt.Errorf("%w: %s", errUnsupportedProtocol, profile.Protocol)
 	}

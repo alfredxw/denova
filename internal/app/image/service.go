@@ -212,12 +212,28 @@ func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSett
 	cfg := config.Config{
 		DefaultImageAPIProfileID: id,
 		ImageAPIEndpoints:        []config.ImageAPIEndpointSettings{{ID: id, Name: endpoint.Name, Provider: resolved.Provider, Protocol: resolved.Protocol, APIKey: resolved.APIKey, BaseURL: resolved.BaseURL, Headers: resolved.Headers}},
-		ImageAPIProfiles:         []config.ImageAPIProfileSettings{{ID: id, Name: resolved.Name, EndpointID: id, Model: resolved.Model, DefaultSize: resolved.Size, DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution, DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat, ComfyUI: &resolved.ComfyUI}},
+		ImageAPIProfiles: []config.ImageAPIProfileSettings{{
+			ID: id, Name: resolved.Name, EndpointID: id, Model: resolved.Model, DefaultSize: resolved.Size,
+			DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution,
+			DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat,
+			DefaultNegativePrompt: resolved.NegativePrompt, DefaultSeed: resolved.Seed,
+			DefaultPromptExtend: resolved.PromptExtend, DefaultThinkingMode: resolved.ThinkingMode,
+			DefaultWatermark: resolved.Watermark, DefaultEnableSequential: resolved.EnableSequential,
+			ComfyUI: &resolved.ComfyUI,
+		}},
+	}
+	generateRequest := imagegen.GenerateRequest{
+		ProfileID: id,
+		Prompt:    "A plain white square on a plain white background.",
+		N:         1,
+	}
+	if isBailianImageProtocol(resolved.Protocol) && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
+		generateRequest.Size = "1024*1024"
 	}
 	pingCtx, cancel := withBoundTimeout(ctx, imagePingTimeout)
 	defer cancel()
 	started := time.Now()
-	if _, err = imagegen.NewService().Generate(pingCtx, &cfg, imagegen.GenerateRequest{ProfileID: id, Prompt: "A plain white square on a plain white background.", N: 1}); err != nil {
+	if _, err = imagegen.NewService().Generate(pingCtx, &cfg, generateRequest); err != nil {
 		return PingResult{}, &providerRequestError{cause: fmt.Errorf("image ping: %w", err)}
 	}
 	return PingResult{OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID, Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model}, nil
@@ -251,4 +267,8 @@ func (s *Service) LoadComfyUIWorkflow(ctx context.Context, endpoint config.Image
 	}
 	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] loaded workflow snapshot profile_id=%s workflow_id=%s prompt_candidates=%d", resolved.ProfileID, snapshot.WorkflowID, len(snapshot.Candidates.Prompt)))
 	return snapshot, nil
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	return protocol == config.ImageProtocolBailianOpenAI || protocol == config.ImageProtocolBailianMultimodal
 }

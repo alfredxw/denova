@@ -12,6 +12,16 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Brief / 简要说明
+
+#### 中文
+
+- 新增阿里云百炼 Token Plan 模型接入：图像生成支持 `qwen-image-3.0-pro` 与 `wan2.7-image-pro`，语音朗读支持 `qwen-audio-3.0-tts-plus`，决策模型支持 `decision-model`；设置页提供对应服务类型和模板。
+
+#### English
+
+- Adds Aliyun Bailian Token Plan model support: image generation for `qwen-image-3.0-pro` and `wan2.7-image-pro`, speech synthesis for `qwen-audio-3.0-tts-plus`, and the `decision-model` for decision tasks, with matching provider options and templates in settings.
+
 ## [v0.10.1] - 2026-12-30
 
 ### Brief / 简要说明

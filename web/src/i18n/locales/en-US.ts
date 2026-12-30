@@ -9,6 +9,7 @@ import settings from './en-US/settings'
 import settingPanel from './en-US/settingPanel'
 import interactive from './en-US/interactive'
 import market from './en-US/market'
+import bailian from './en-US/bailian'
 import platform from './en-US/platform'
 
 const enUS = {
@@ -23,6 +24,7 @@ const enUS = {
   ...settingPanel,
   ...interactive,
   ...market,
+  ...bailian,
   ...platform,
 } as const
 
