@@ -76,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test ./internal/app -run "TestManagedDataDirectoryRunsAfterCopyingToAnotherRoot" -count=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test ./internal/agents/session -run "TestMigrateV090ToSQLiteBacksUpStripsSourceHashAndIsRetryable|TestMigrateSessionDBV2ToV3BackupAndBackfill" -count=1
+          go test ./internal/agents/session -run "TestMigrateV090|TestRepairV0100|TestMigrateSessionDBV2ToV3BackupAndBackfill" -count=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test ./internal/automation -run "TestMigrateV090BackupsConvergesPendingRunsAndCleansObsoleteFiles" -count=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

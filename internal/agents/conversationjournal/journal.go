@@ -23,7 +23,9 @@ import (
 )
 
 const (
-	transactionKind      = "denova.conversation.append"
+	// TransactionKind is the canonical discriminator for append transaction lines.
+	TransactionKind      = "denova.conversation.append"
+	transactionKind      = TransactionKind
 	transactionVersion   = 1
 	indexVersion         = 1
 	defaultFlushEvery    = 128

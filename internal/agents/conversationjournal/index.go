@@ -52,6 +52,7 @@ type transaction struct {
 
 var (
 	transactionKindBytes = []byte(transactionKind)
+	journalFieldBytes    = []byte(`"journal"`)
 	checksumSuffixPrefix = []byte(`,"checksum":"`)
 	closingBraceByte     = []byte{'}'}
 )
@@ -261,6 +262,47 @@ func encodeTransaction(identity Identity, cursor Cursor, previousSHA string, pay
 	var hexBuf [checksumHexLen]byte
 	hex.Encode(hexBuf[:], digest[:])
 	return append(append(encoded, hexBuf[:]...), '"', '}'), nil
+}
+
+// UnwrapTransactionLine inspects one JSONL line from a conversation journal.
+// When isTx is false, the line is a flat legacy record. When isTx is true and
+// err is nil, records holds the unwrapped payloads; checksumOK reports whether
+// the line checksum matched so forward migrations can warn without losing
+// recoverable valid-JSON history. Unrecognized non-empty "journal" envelopes
+// return an explicit error.
+func UnwrapTransactionLine(line []byte) (records []json.RawMessage, isTx bool, checksumOK bool, err error) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		var invalid struct{}
+		return nil, false, false, json.Unmarshal(trimmed, &invalid)
+	}
+	if trimmed[0] != '{' || !bytes.Contains(trimmed, journalFieldBytes) {
+		return nil, false, true, nil
+	}
+	var disc struct {
+		Journal string `json:"journal"`
+	}
+	if err := json.Unmarshal(trimmed, &disc); err != nil {
+		// A non-string top-level "journal" field belongs to a non-envelope record.
+		return nil, false, true, nil
+	}
+	if disc.Journal == "" {
+		return nil, false, true, nil
+	}
+	if disc.Journal != TransactionKind {
+		return nil, false, false, fmt.Errorf("unsupported conversation journal format %q", disc.Journal)
+	}
+	var decoded transaction
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return nil, true, false, fmt.Errorf("decode conversation transaction: %w", err)
+	}
+	if decoded.Version != transactionVersion {
+		return nil, true, false, fmt.Errorf("unsupported conversation transaction version %d", decoded.Version)
+	}
+	if len(decoded.Records) == 0 {
+		return nil, true, false, fmt.Errorf("conversation transaction has no records")
+	}
+	return decoded.Records, true, verifyTransactionChecksum(trimmed, decoded), nil
 }
 
 func decodeTransaction(line []byte) (transactionBody, bool, error) {

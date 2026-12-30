@@ -320,6 +320,19 @@ func TestCodecAndSkipOrHashLine(t *testing.T) {
 	if _, common, err := decodeTransaction([]byte(`{"version":"legacy-text","note":"mentions ` + transactionKind + `"}`)); err != nil || common {
 		t.Fatalf("legacy decode: common=%v err=%v", common, err)
 	}
+	if recs, isTx, sumOK, err := UnwrapTransactionLine(encoded); err != nil || !isTx || !sumOK || len(recs) != 1 {
+		t.Fatalf("UnwrapTransactionLine valid tx: isTx=%v sumOK=%v len=%d err=%v", isTx, sumOK, len(recs), err)
+	}
+	tampered := bytes.Replace(encoded, []byte("hello"), []byte("HELLO"), 1)
+	if recs, isTx, sumOK, err := UnwrapTransactionLine(tampered); err != nil || !isTx || sumOK || len(recs) != 1 {
+		t.Fatalf("UnwrapTransactionLine tampered checksum: isTx=%v sumOK=%v len=%d err=%v", isTx, sumOK, len(recs), err)
+	}
+	if recs, isTx, sumOK, err := UnwrapTransactionLine([]byte(`{"type":"message","content":"mentions \"journal\""}`)); err != nil || isTx || !sumOK || recs != nil {
+		t.Fatalf("UnwrapTransactionLine flat record: isTx=%v sumOK=%v recs=%v err=%v", isTx, sumOK, recs, err)
+	}
+	if _, _, _, err := UnwrapTransactionLine([]byte(`{"journal":"denova.conversation.unknown","version":1,"records":[{"type":"message"}]}`)); err == nil {
+		t.Fatalf("expected error for unrecognized journal discriminator")
+	}
 	hasher := sha256.New()
 	for _, raw := range []string{
 		strings.Repeat("a", 15) + "\r\n", strings.Repeat("b", 15) + "\r\r\n",

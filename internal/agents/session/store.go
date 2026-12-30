@@ -460,10 +460,15 @@ func openSessionDB(dir string, create bool) (*sessionDB, error) {
 		return nil, fmt.Errorf("migrate v0.9.0 sessions in %s: %w", cleanDir, err)
 	}
 	db, err := openRawSessionDB(cleanDir, dbPath)
-	if err == nil {
-		db.refs, dbRegistry[dbPath] = 1, db
+	if err != nil {
+		return nil, err
 	}
-	return db, err
+	if err := maybeRepairV09Migration(cleanDir, dbPath, db); err != nil {
+		_ = db.closeNow()
+		return nil, fmt.Errorf("repair v0.9.0 sessions in %s: %w", cleanDir, err)
+	}
+	db.refs, dbRegistry[dbPath] = 1, db
+	return db, nil
 }
 func withExistingDB(dir string, fn func(*sessionDB) error) error {
 	db, err := openSessionDB(dir, false)
