@@ -12,6 +12,18 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+## [v0.10.1] - 2026-12-30
+
+### Brief / 简要说明
+
+#### 中文
+
+- 修复从 v0.9.0 升级后部分会话为空或历史不完整的问题。已升级到 v0.10.0 的用户请保留 `sessions.v0.9.0.bak` 备份目录。用 v0.10.1 打开受影响的项目时，应用会先备份当前数据库，再从该目录补回缺失历史，保留升级后新增的消息。无需删除 `sessions.db`。
+
+#### English
+
+- Fixed empty or incomplete conversations after upgrading from v0.9.0. If you already installed v0.10.0, keep the `sessions.v0.9.0.bak` directory. When you open an affected project, v0.10.1 backs up the current database and restores missing history from that directory while keeping newer messages. Leave `sessions.db` in place.
+
 ## [v0.10.0] - 2026-12-29
 
 ### Brief / 简要说明
