@@ -418,6 +418,7 @@ function MessageListContent(props: MessageListProps) {
             key={scrollResetKey || 'default'} ref={scrollLock.virtuosoRef} scrollerRef={setScroller}
             onScroll={handleMessageScroll} onWheel={scrollLock.onWheel} onKeyDown={scrollLock.onKeyDown}
             onPointerDown={scrollLock.onPointerDown} onPointerMove={scrollLock.onPointerMove} onPointerUp={scrollLock.onPointerUp} onPointerCancel={scrollLock.onPointerCancel}
+            onTouchStart={scrollLock.onTouchStart} onTouchMove={scrollLock.onTouchMove} onTouchEnd={scrollLock.onTouchEnd} onTouchCancel={scrollLock.onTouchCancel}
             atBottomStateChange={scrollLock.onAtBottomStateChange} atBottomThreshold={VIRTUOSO_BOTTOM_THRESHOLD}
             totalListHeightChanged={tailFollowActive ? scrollLock.syncStreamingTailLayout : scrollLock.syncIdleBottomLayout}
             initialTopMostItemIndex={initialPosition === 'end' ? INITIAL_END_INDEX : 0} firstItemIndex={firstItemIndex}

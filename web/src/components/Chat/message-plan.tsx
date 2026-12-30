@@ -1,10 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { CheckCircle2, Circle, CircleDot, ClipboardCheck, ListTodo, Loader2, Pencil, RefreshCw, X } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Circle, CircleDot, ClipboardCheck, ListTodo, Loader2, Pencil, RefreshCw, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible'
-import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 import type { ChatMessage, ChatPlanAction, ContextCompactionChatMessage, ProposedPlanChatMessage, TodoChatMessage, ToolCallChatMessage } from '@/lib/api'
 import { parsePartialJson } from '@/lib/partial-json'
 import { planDisplayContent } from '@/lib/plan-mode'
@@ -24,11 +23,8 @@ export function ContextCompactionBlock({ message }: { message: ContextCompaction
   const status = message.status || 'running'
   const isRunning = status === 'running'
   const summary = (message.content || '').trim()
-  const scrollLock = useBottomScrollLock<HTMLDivElement>({
-    enabled: isRunning || message.streaming === true,
-    resetKey: `${message.id || message.created_at || 'context-compaction'}:summary`,
-    contentKey: `${status}:${message.phase || ''}:${summary.length}`,
-  })
+  const [expanded, setExpanded] = useVirtualizedMessageState('compaction-expanded', false)
+  const collapsible = summary.length > 220 || summary.split('\n').length > 4
 
   return (
     <div className="flex justify-start">
@@ -48,14 +44,26 @@ export function ContextCompactionBlock({ message }: { message: ContextCompaction
           </div>
         </div>
         <div
-          ref={scrollLock.ref} onScroll={scrollLock.onScroll} onWheel={scrollLock.onWheel} onKeyDown={scrollLock.onKeyDown}
-          data-nova-scroll-lock="context-compaction-summary"
-          className="min-w-0 max-w-full max-h-40 overflow-x-hidden overflow-y-auto border-t border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--nova-text-muted)] whitespace-pre-wrap [overflow-anchor:none] [overflow-wrap:anywhere]"
+          data-testid="context-compaction-summary"
+          className={`min-w-0 max-w-full border-t border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-2.5 text-[11px] leading-relaxed text-[var(--nova-text-muted)] whitespace-pre-wrap [overflow-wrap:anywhere] ${collapsible && !expanded ? 'line-clamp-5' : ''}`}
         >
           {summary || (message.runtime_managed
             ? t(isRunning ? 'chat.contextCompaction.runtimeRunning' : status === 'success' ? 'chat.contextCompaction.runtimeCompleted' : 'chat.contextCompaction.runtimeFailed')
             : t(isRunning ? 'chat.contextCompaction.waiting' : 'chat.contextCompaction.empty'))}
         </div>
+        {collapsible ? (
+          <div className="flex justify-end border-t border-[var(--nova-border)] px-2 py-1">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((current) => !current)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--nova-text-muted)] transition-colors hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--nova-ring)]"
+            >
+              <ChevronDown className={`h-3 w-3 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+              {t(expanded ? 'chat.contextCompaction.collapse' : 'chat.contextCompaction.expand')}
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   )

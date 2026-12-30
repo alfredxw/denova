@@ -95,11 +95,22 @@ func (service *Service) Summary(ctx context.Context, projectID string) (string, 
 }
 
 func (service *Service) SetChapterConfirmed(ctx context.Context, projectID, path string, confirmed bool) error {
+	_, err := service.SetChaptersConfirmed(ctx, projectID, []string{path}, confirmed)
+	return err
+}
+
+func (service *Service) SetChaptersConfirmed(ctx context.Context, projectID string, paths []string, confirmed bool) ([]string, error) {
 	runtime, err := service.resolve(projectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return runtime.fs.WithWriteLock(ctx, func() error { return runtime.files.SetChapterConfirmed(path, confirmed) })
+	var normalized []string
+	err = runtime.fs.WithWriteLock(ctx, func() error {
+		var writeErr error
+		normalized, writeErr = runtime.files.SetChaptersConfirmed(paths, confirmed)
+		return writeErr
+	})
+	return normalized, err
 }
 
 type runtime struct {

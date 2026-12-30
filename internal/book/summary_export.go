@@ -375,45 +375,76 @@ func countWritingWords(content string) int {
 }
 
 func (s *Service) SetChapterConfirmed(relPath string, confirmed bool) error {
+	_, err := s.SetChaptersConfirmed([]string{relPath}, confirmed)
+	return err
+}
+
+func normalizeChapterPath(workspace, relPath string) (string, error) {
 	if strings.TrimSpace(relPath) == "" {
-		return errors.New("章节路径不能为空")
+		return "", errors.New("章节路径不能为空")
 	}
-	absPath, err := SafePath(s.workspace, relPath)
+	absPath, err := SafePath(workspace, relPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if info.IsDir() {
-		return errors.New("章节路径不能是目录")
+		return "", errors.New("章节路径不能是目录")
 	}
 	if !isChapterTextFile(info.Name()) {
-		return errors.New("仅支持 md/txt 章节文件")
+		return "", errors.New("仅支持 md/txt 章节文件")
 	}
-	rel, err := filepath.Rel(s.workspace, absPath)
+	rel, err := filepath.Rel(workspace, absPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	normalized := filepath.ToSlash(rel)
 	if normalized == "chapters" || !strings.HasPrefix(normalized, "chapters/") {
-		return errors.New("只能确认 chapters/ 下的章节")
+		return "", errors.New("只能确认 chapters/ 下的章节")
+	}
+	return normalized, nil
+}
+
+// SetChaptersConfirmed records confirmation for a batch of chapters with one store write.
+func (s *Service) SetChaptersConfirmed(relPaths []string, confirmed bool) ([]string, error) {
+	if len(relPaths) == 0 {
+		return nil, errors.New("章节路径不能为空")
+	}
+	normalized := make([]string, 0, len(relPaths))
+	seen := make(map[string]struct{}, len(relPaths))
+	for _, relPath := range relPaths {
+		path, err := normalizeChapterPath(s.workspace, relPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seen[path]; exists {
+			continue
+		}
+		seen[path] = struct{}{}
+		normalized = append(normalized, path)
 	}
 	store, err := s.readChapterStatusStore()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if confirmed {
-		store.Chapters[normalized] = true
-	} else {
-		delete(store.Chapters, normalized)
+	if store.Chapters == nil {
+		store.Chapters = map[string]bool{}
+	}
+	for _, path := range normalized {
+		if confirmed {
+			store.Chapters[path] = true
+		} else {
+			delete(store.Chapters, path)
+		}
 	}
 	if err := s.writeChapterStatusStore(store); err != nil {
-		return err
+		return nil, err
 	}
-	s.InvalidateSummary([]string{normalized}, false)
-	return nil
+	s.InvalidateSummary(normalized, false)
+	return normalized, nil
 }
 
 func (s *Service) chapterConfirmedMap() map[string]bool {

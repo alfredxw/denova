@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { AgentChatTransport, buildAgentChatRequestBody, discardAgentPreviews, initialSubmissionOutcomeForStatus, reconcileTimelineItems, type AgentTimelineItem } from './agent-ui'
 import { APIError } from './api-client'
-import { agentViewToRenderMessage, buildAgentMessageViews, shareAgentMessageViews } from './agent-message-view'
+import { agentViewStableKey, agentViewToRenderMessage, buildAgentMessageViews, shareAgentMessageViews } from './agent-message-view'
 import { applyTimelineBatch, TimelineStreamProjection } from './agent-stream-projection'
 import { createAgentToolMessage } from './agent-ui-message'
 
@@ -56,6 +56,15 @@ describe('agent-ui views, reconciliation, and stream projection', () => {
     const snap = structuredClone([confirmed, { ...failedText, text: 'more' }])
     const next = shareAgentMessageViews(prev, buildAgentMessageViews(snap))
     expect(next[0]).toBe(prev[0]); expect(next[1]).not.toBe(prev[1])
+  })
+
+  it('keeps failed and succeeded compaction rows with the same record id distinct', () => {
+    const views = buildAgentMessageViews([
+      { id: 'compaction-1', kind: 'context_compaction', status: 'error', metadata: { created_at: '2026-12-20T09:52:40Z' }, data: { id: 'compaction-1', role: 'context_compaction', status: 'failed' } },
+      { id: 'compaction-1', kind: 'context_compaction', status: 'success', metadata: { created_at: '2026-12-20T09:53:39Z' }, data: { id: 'compaction-1', role: 'context_compaction', status: 'completed' } },
+    ])
+    expect(views).toHaveLength(2)
+    expect(agentViewStableKey(views[0])).not.toBe(agentViewStableKey(views[1]))
   })
 
   it('reconciles Ask, tool approvals, raw input_text, replay prefixes, distinct segments, and request bodies', () => {

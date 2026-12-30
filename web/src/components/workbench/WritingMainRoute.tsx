@@ -57,7 +57,7 @@ export interface WritingMainRouteProps {
   referencePaneState?: WritingReferencePaneState; referenceFileLoadStatus?: ReferenceFileLoadStatus
   onToggleAgent: () => void; onCloseReview: () => void; onOpenReviewFile: ChangeReviewProps['onOpenFile']
   onWorkspaceChanged: (paths: string[]) => void | Promise<void>; onFeedbackCommentsChange: ChangeReviewProps['onFeedbackCommentsChange']
-  onActivateTab: (tab: Tab) => void; onCloseTab: (tab: Tab) => void; onToggleTabPin: (tab: Tab) => void
+  onActivateTab: (tab: Tab) => void; onCloseTab: (tab: Tab) => void; onCloseTabs?: (tabs: Tab[]) => void | Promise<void>; onToggleTabPin: (tab: Tab) => void
   onMoveTab: (sourceKey: string, targetKey: string) => void; onEditorFlushHandlerChange: (handler: EditorFlushHandler | null) => void
   onOpenLoreLibrary: () => void; onReferenceFile?: (path: string) => void; onReferenceLoreItem: LoreWorkspaceProps['onReferenceItem']
   onOpenReferenceTarget?: (target: WritingReferenceTarget) => void; onNavigateReferenceHistory?: (direction: -1 | 1) => void
@@ -179,7 +179,7 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
       <div data-writing-content-layer="true" aria-hidden={reviewVisible} inert={reviewVisible} className={`absolute inset-0 z-0 flex min-h-0 flex-col ${reviewVisible ? 'pointer-events-none' : ''}`}>
         <TabController
           tabs={tabs} activeTabKey={props.activeTabKey} summary={summary} actions={isMobile ? undefined : props.tabActions}
-          onActivateTab={props.onActivateTab} onCloseTab={props.onCloseTab} onTogglePin={props.onToggleTabPin} onMoveTab={props.onMoveTab}
+          onActivateTab={props.onActivateTab} onCloseTab={props.onCloseTab} onCloseTabs={props.onCloseTabs} onTogglePin={props.onToggleTabPin} onMoveTab={props.onMoveTab}
           onOpenInReference={openTabInReference}
         />
         <div ref={splitContainerRef} className={`relative flex min-h-0 flex-1 ${isMobile ? 'flex-col' : ''}`}>

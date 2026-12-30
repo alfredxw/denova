@@ -230,6 +230,12 @@ export function shareAgentMessageViews(previous: AgentMessageView[], next: Agent
 }
 
 export function agentViewStableKey(view: AgentMessageView) {
+  if (view.kind === 'context-compaction') {
+    // Automatic compaction can persist a failed attempt and a later success
+    // with the same backend record ID. Include the timestamp so both history
+    // rows remain distinct instead of colliding as duplicate React keys.
+    return `${view.kind}:${view.messageId}:${view.partId}:${view.status}:${view.metadata.created_at || ''}`
+  }
   const runID = view.metadata.run_id?.trim(), segmentID = view.metadata.display_segment_id?.trim()
   const isTool = view.kind === 'tool' || view.kind === 'tool-result'
   if (runID && segmentID) return isTool && view.partId ? `${view.kind}:run:${runID}:segment:${segmentID}:part:${view.partId}` : `${view.kind}:run:${runID}:segment:${segmentID}`

@@ -14,6 +14,7 @@ import { flattenFileTree, formatNumber } from '@/components/workbench/workbench-
 import { fetchProjectSettings } from '@/features/settings/api'
 import type { FileNode } from '@/hooks/useWorkspace'
 import type { ChapterStructure, ChapterSummary, DocumentPreview, InsertPosition, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename } from '@/lib/api'
+import { ChapterBulkConfirmButton } from './ChapterBulkConfirmButton'
 import { OutlineFileActions, type OutlineFileActionHandlers, type OutlineFileMenuOperations } from './OutlineFileActions'
 import { allocateChapterPath, allocateVolumePath, InvalidManuscriptFormatError, remapManuscriptPath } from './manuscript-paths'
 import '@/components/file-tree/FileTreeMenu.css'
@@ -33,6 +34,7 @@ export interface ChapterOutlineProps {
   manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onChangeStructure?: () => void; onRequestBookSettingCreate?: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
 }
 interface OutlineVolume {
   index?: number; key: string; label: string; chapters: ChapterSummary[]; children?: OutlineVolume[]
@@ -43,6 +45,7 @@ type OutlineRow = { kind: 'volume'; key: string; volume: OutlineVolume; expanded
 interface OutlineListContext {
   header: ReactNode; selectedFile: string | null; chapterCountLabel: (count: number) => string; onToggleVolume: (key: string) => void
   onSelectFile: (path: string) => void; onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
   handlers: OutlineFileActionHandlers; isSectionsStructure: boolean; fileOperations: OutlineFileMenuOperations
 }
 
@@ -53,7 +56,7 @@ const parentDir = (path: string) => path.slice(0, path.lastIndexOf('/'))
 
 /** Writing outline with a pinnable book-settings frame and windowed chapter navigation. */
 export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutlineProps) {
-  const { projectId, workspace, tree, chapters, structure = 'volumes', manuscript, ideas, outline, chapterPlans, selectedFile, loreTabActive, revealRequest, manuscriptRenames, onRenumberChapters, onChangeStructure } = props
+  const { projectId, workspace, tree, chapters, structure = 'volumes', manuscript, ideas, outline, chapterPlans, selectedFile, loreTabActive, revealRequest, manuscriptRenames, onRenumberChapters, onChangeStructure, onSetChaptersConfirmed } = props
   const { t } = useTranslation()
   const [headerPinned, setHeaderPinned] = useState(() => { try { return typeof window === 'undefined' || window.localStorage.getItem(PINNED_KEY) !== 'false' } catch { return true } })
   const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(() => new Set())
@@ -198,6 +201,14 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
           <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-medium text-[var(--nova-text-faint)]">
             <span className="shrink-0">{t('bookStructure.manuscript')}</span>
             <div className="flex items-center gap-1">
+              {onSetChaptersConfirmed ? (
+                <ChapterBulkConfirmButton
+                  chapters={chapters}
+                  scope="book"
+                  onSetChaptersConfirmed={onSetChaptersConfirmed}
+                  className="mr-0.5"
+                />
+              ) : null}
               {containers.length > 0 && (
                 <TooltipIconButton label={t(allCollapsed ? 'common.expandAll' : 'common.collapseAll')} tooltipSide="bottom" className="shrink-0" onClick={() => setCollapsedVolumes((prev) => (containers.every((v) => prev.has(v.key)) ? new Set() : new Set(containers.map((v) => v.key))))}>
                   {allCollapsed ? <ChevronsUpDown className="h-3.5 w-3.5" /> : <ChevronsDownUp className="h-3.5 w-3.5" />}
@@ -233,10 +244,15 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
 
   const chapterCountLabel = useCallback((count: number) => t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count }), [structure, t])
   const handleToggleVolume = useCallback((key: string) => setCollapsedVolumes((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next }), [])
+  const handleSetChaptersConfirmed = useCallback((paths: string[], confirmed: boolean) => {
+    return props.onSetChaptersConfirmed?.(paths, confirmed) ?? Promise.resolve()
+  }, [props.onSetChaptersConfirmed])
   const listContext = useMemo<OutlineListContext>(() => ({
     header, selectedFile, chapterCountLabel, onToggleVolume: handleToggleVolume,
-    onSelectFile: handleSelectFile, onSetChapterConfirmed: props.onSetChapterConfirmed, handlers: rowHandlers, isSectionsStructure: structure === 'sections', fileOperations,
-  }), [chapterCountLabel, fileOperations, handleSelectFile, handleToggleVolume, header, props.onSetChapterConfirmed, rowHandlers, selectedFile, structure])
+    onSelectFile: handleSelectFile, onSetChapterConfirmed: props.onSetChapterConfirmed,
+    onSetChaptersConfirmed: onSetChaptersConfirmed ? handleSetChaptersConfirmed : undefined,
+    handlers: rowHandlers, isSectionsStructure: structure === 'sections', fileOperations,
+  }), [chapterCountLabel, fileOperations, handleSelectFile, handleSetChaptersConfirmed, handleToggleVolume, header, onSetChaptersConfirmed, props.onSetChapterConfirmed, rowHandlers, selectedFile, structure])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -280,12 +296,20 @@ function renderOutlineRow(_index: number, row: OutlineRow, ctx: OutlineListConte
           onDeleteWithRenumber={ctx.handlers.onDeleteWithRenumber} deleteRenumberLabel={isChapterDir ? 'bookStructure.deleteRenumberChapters' : 'bookStructure.deleteRenumberVolume'}
           fileOperations={ctx.fileOperations}
         >
-          <button type="button" aria-label={`${volume.label} ${countLabel}`} aria-expanded={expanded} onClick={() => ctx.onToggleVolume(volume.key)} className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-8 text-left">
+          <button type="button" aria-label={`${volume.label} ${countLabel}`} aria-expanded={expanded} onClick={() => ctx.onToggleVolume(volume.key)} className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-16 max-md:pr-24 text-left">
             {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />}
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
             <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--nova-text)]">{volume.label}</span>
             <span className="shrink-0 text-[11px] text-[var(--nova-text-faint)]">{countLabel}</span>
           </button>
+          {ctx.onSetChaptersConfirmed ? (
+            <ChapterBulkConfirmButton
+              chapters={volume.chapters}
+              scope="volume"
+              onSetChaptersConfirmed={ctx.onSetChaptersConfirmed}
+              className="absolute right-8 top-1/2 z-10 -translate-y-1/2 max-md:right-[52px]"
+            />
+          ) : null}
         </OutlineFileActions>
       </div>
     )
@@ -322,16 +346,16 @@ const ChapterOutlineItem = memo(function ChapterOutlineItem({ chapter, active, o
     >
       <div className={`nova-nav-item relative w-full border text-left ${active ? 'is-active border-[var(--nova-border)]' : 'border-transparent bg-[var(--nova-surface)]'}`} data-chapter-path={chapter.path}>
         <button type="button" className="w-full px-3 py-2 text-left" onClick={(e: MouseEvent<HTMLButtonElement>) => { if (e.altKey && handlers.onOpenInReference) { e.preventDefault(); handlers.onOpenInReference(chapter.path); return } void onSelectFile(chapter.path) }}>
-          <div className="flex w-full min-w-0 items-center gap-2 pr-6 text-left">
+          <div className="flex w-full min-w-0 items-center gap-2 pr-14 max-md:pr-24 text-left">
             <BookOpen className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--nova-text)]' : 'text-[var(--nova-text-muted)]'}`} />
             <span className="min-w-0 flex-1 truncate text-xs font-medium">{chapter.display_title}</span>
           </div>
-          <div className="mt-1 flex items-center justify-between gap-2 overflow-hidden pr-6 text-[11px] text-[var(--nova-text-faint)]">
+          <div className="mt-1 flex min-w-0 items-center justify-between gap-2 max-md:pr-24 text-[11px] text-[var(--nova-text-faint)]">
             <span className="min-w-0 truncate">{t('common.words', { count: formatNumber(chapter.words) })}</span>
             <span className="shrink-0 whitespace-nowrap rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 text-[var(--nova-text-muted)]">{t(chapter.words === 0 ? 'bookStructure.status.empty' : chapter.confirmed ? 'bookStructure.status.confirmed' : 'bookStructure.status.draft')}</span>
           </div>
         </button>
-        <button type="button" disabled={chapter.words === 0} aria-label={toggleTitle} aria-busy={saving} aria-disabled={saving || chapter.words === 0} onClick={() => void toggleConfirmed()} className={`absolute bottom-1.5 right-1.5 inline-flex h-5 w-5 items-center justify-center rounded-[var(--nova-radius)] text-[var(--nova-text-faint)] hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] disabled:cursor-not-allowed disabled:opacity-40 ${saving ? 'opacity-70' : ''}`}>
+        <button type="button" disabled={chapter.words === 0} aria-label={toggleTitle} aria-busy={saving} aria-disabled={saving || chapter.words === 0} onClick={() => void toggleConfirmed()} className={`absolute right-8 top-1 max-md:right-[52px] inline-flex h-6 w-6 items-center justify-center rounded-[var(--nova-radius)] text-[var(--nova-text-faint)] hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--nova-ring)] ${saving ? 'opacity-70' : ''}`}>
           <ConfirmIcon className={`h-3.5 w-3.5 ${saving ? 'animate-spin' : ''}`} />
         </button>
       </div>
