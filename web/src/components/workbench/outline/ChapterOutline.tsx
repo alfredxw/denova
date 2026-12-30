@@ -12,10 +12,12 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { BookSettingsShortcuts } from '@/components/workbench/BookSettingsShortcuts'
 import { flattenFileTree, formatNumber } from '@/components/workbench/workbench-utils'
 import { fetchProjectSettings } from '@/features/settings/api'
+import { useIsMobile } from '@/hooks/useIsMobile'
 import type { FileNode } from '@/hooks/useWorkspace'
 import type { ChapterStructure, ChapterSummary, DocumentPreview, InsertPosition, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename } from '@/lib/api'
 import { OutlineFileActions, type OutlineFileActionHandlers, type OutlineFileMenuOperations } from './OutlineFileActions'
-import { allocateChapterPath, allocateVolumePath, InvalidManuscriptFormatError, remapManuscriptPath } from './manuscript-paths'
+import { allocateChapterPath, allocateVolumePath, InvalidManuscriptFormatError } from './manuscript-paths'
+import { ancestorVolumeKeys, useOutlineDisclosure } from './outline-disclosure'
 import '@/components/file-tree/FileTreeMenu.css'
 
 export interface OutlineRevealRequest { path: string; nonce: number }
@@ -23,6 +25,7 @@ export interface ChapterOutlineProps {
   projectId: string; workspace?: string; tree: FileNode[]; chapters: ChapterSummary[]; structure?: ChapterStructure
   manuscript?: ManuscriptNode[]; ideas?: DocumentPreview; outline?: DocumentPreview; chapterPlans: DocumentPreview[]
   selectedFile: string | null; loreTabActive?: boolean; revealRequest?: OutlineRevealRequest | null
+  mobileOpenNonce?: number
   onSelectFile: (path: string) => void | Promise<void>; onOpenLoreTab?: () => void | Promise<boolean | void>
   onOpenInReference?: (path: string) => void; onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>; onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -44,9 +47,15 @@ interface OutlineListContext {
   header: ReactNode; selectedFile: string | null; chapterCountLabel: (count: number) => string; onToggleVolume: (key: string) => void
   onSelectFile: (path: string) => void; onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
   handlers: OutlineFileActionHandlers; isSectionsStructure: boolean; fileOperations: OutlineFileMenuOperations
+  isMobile: boolean; currentVolumeLabel: string; currentVolumeBadge: string
 }
 
 const PINNED_KEY = 'nova.outline.book-settings-header-pinned'
+const BACK_TO_TOP_THRESHOLD_PX = 320
+const LOCATE_RETRY_WINDOW_MS = 500
+function currentTimeMs() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now()
+}
 const OUTLINE_COMPONENTS: Components<OutlineRow, OutlineListContext> = { Header: ({ context }) => <>{context.header}</>, Footer: () => <div className="h-2" aria-hidden="true" /> }
 const CREATE_TITLES: Record<ManuscriptCreateRequest['kind'], string> = { section: 'bookStructure.section', volume: 'planning.create.volume', chapter: 'planning.create.chapter' }
 const parentDir = (path: string) => path.slice(0, path.lastIndexOf('/'))
@@ -55,28 +64,22 @@ const parentDir = (path: string) => path.slice(0, path.lastIndexOf('/'))
 export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutlineProps) {
   const { projectId, workspace, tree, chapters, structure = 'volumes', manuscript, ideas, outline, chapterPlans, selectedFile, loreTabActive, revealRequest, manuscriptRenames, onRenumberChapters, onChangeStructure } = props
   const { t } = useTranslation()
+  const isMobile = useIsMobile()
   const [headerPinned, setHeaderPinned] = useState(() => { try { return typeof window === 'undefined' || window.localStorage.getItem(PINNED_KEY) !== 'false' } catch { return true } })
-  const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(() => new Set())
   const [planHistoryOpen, setPlanHistoryOpen] = useState(false)
   const [createRequest, setCreateRequest] = useState<ManuscriptCreateRequest | null>(null)
   const [listScrolled, setListScrolled] = useState(false)
   const [backToTopVisible, setBackToTopVisible] = useState(false)
+  const [scrollerElement, setScrollerElement] = useState<HTMLElement | null>(null)
   const virtuosoRef = useRef<VirtuosoHandle>(null)
   const scrollerRef = useRef<HTMLElement | null>(null)
+  const readyRef = useRef(false)
   const panelSelectionRef = useRef(false)
   const lastAutoLocatedRef = useRef<string | null>(null)
-  const locateFrameRef = useRef<number | null>(null)
+  const activeLocateRef = useRef<{ signature: string; cancel: () => void } | null>(null)
+  const suppressScrollCancelRef = useRef(false)
+  const lastMobileOpenNonceRef = useRef<number | null>(null)
 
-  const remapCollapsed = useCallback((renames: readonly ManuscriptPathRename[], deletedPath?: string) => {
-    if (!renames.length) return
-    setCollapsedVolumes((prev) => {
-      if (prev.size === 0) return prev
-      const next = new Set<string>()
-      for (const key of prev) if (!deletedPath || (key !== deletedPath && !key.startsWith(`${deletedPath}/`))) next.add(remapManuscriptPath(key, renames))
-      return next
-    })
-  }, [])
-  useEffect(() => { if (manuscriptRenames?.renames.length) remapCollapsed(manuscriptRenames.renames) }, [manuscriptRenames, remapCollapsed])
   useEffect(() => { try { window.localStorage.setItem(PINNED_KEY, String(headerPinned)) } catch { /* ignore */ } }, [headerPinned])
 
   const volumes = useMemo(() => groupChaptersByVolume(chapters, t, manuscript, structure), [chapters, t, manuscript, structure])
@@ -86,21 +89,248 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
     visit(volumes)
     return all
   }, [volumes])
+  const containerKeys = useMemo(() => containers.map((container) => container.key), [containers])
+  const disclosure = useOutlineDisclosure({
+    projectId,
+    workspace,
+    mobile: isMobile,
+    containerKeys,
+    selectedFile,
+    manuscriptRenames,
+  })
+  const collapsedVolumes = disclosure.collapsedVolumes
+  const collapsedVolumesRef = useRef<ReadonlySet<string>>(collapsedVolumes)
+  collapsedVolumesRef.current = collapsedVolumes
+  const containerKeysRef = useRef(containerKeys)
+  containerKeysRef.current = containerKeys
+  const selectedFileRef = useRef(selectedFile)
+  selectedFileRef.current = selectedFile
+  const isMobileRef = useRef(isMobile)
+  isMobileRef.current = isMobile
+
+  const chapterVolumeByPath = useMemo(() => {
+    const result = new Map<string, string>()
+    for (const volume of volumes) {
+      for (const chapter of volume.chapters) result.set(chapter.path, chapter.path.slice(0, chapter.path.lastIndexOf('/')))
+    }
+    return result
+  }, [volumes])
+  const chapterVolumeByPathRef = useRef(chapterVolumeByPath)
+  chapterVolumeByPathRef.current = chapterVolumeByPath
+
   const rows = useMemo(() => flattenVisibleRows(volumes, collapsedVolumes), [collapsedVolumes, volumes])
   const rowIndexRef = useRef<Map<string, number>>(new Map())
-  rowIndexRef.current = useMemo(() => new Map(rows.flatMap((row, i) => (row.kind === 'chapter' ? [[row.chapter.path, i]] : []))), [rows])
+  rowIndexRef.current = useMemo(
+    () => new Map(rows.flatMap<[string, number]>((row, i) => (row.kind === 'chapter' ? [[row.chapter.path, i]] : []))),
+    [rows],
+  )
+  const rowIndexByVolumeRef = useRef<Map<string, number>>(new Map())
+  rowIndexByVolumeRef.current = useMemo(
+    () => new Map(rows.flatMap<[string, number]>((row, i) => (row.kind === 'volume' ? [[row.volume.key, i]] : []))),
+    [rows],
+  )
+
+  // A drawer slide or layout pass can briefly leave the virtualized scroller at zero height.
+  // Observe real layout measurements and require two consecutive stable non-zero heights.
+  useEffect(() => {
+    readyRef.current = false
+    if (!scrollerElement) return
+    const scroller = scrollerElement
+    let frame: number | null = null
+    let framesLeft = 90
+    let lastHeight = 0
+    let stableMeasurements = 0
+    const schedule = () => {
+      if (readyRef.current || frame !== null || framesLeft <= 0) return
+      frame = requestAnimationFrame(measure)
+    }
+    const measure = () => {
+      frame = null
+      if (!scroller.isConnected) return
+      const height = scroller.clientHeight
+      if (height > 0) {
+        if (height === lastHeight) stableMeasurements += 1
+        else {
+          lastHeight = height
+          stableMeasurements = 1
+        }
+        if (stableMeasurements >= 2) {
+          readyRef.current = true
+          return
+        }
+      } else {
+        lastHeight = 0
+        stableMeasurements = 0
+        readyRef.current = false
+      }
+      if (framesLeft > 0) {
+        framesLeft -= 1
+        schedule()
+      }
+    }
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      const height = scroller.clientHeight
+      if (height <= 0) {
+        readyRef.current = false
+        lastHeight = 0
+        stableMeasurements = 0
+        framesLeft = 90
+      } else if (!readyRef.current) {
+        framesLeft = Math.max(framesLeft, 2)
+      }
+      schedule()
+    }) : null
+    observer?.observe(scroller)
+    schedule()
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      observer?.disconnect()
+      readyRef.current = false
+    }
+  }, [scrollerElement])
+
+  const isReady = useCallback(() => {
+    const scroller = scrollerRef.current
+    return Boolean(readyRef.current && scroller && scroller.isConnected && scroller.clientHeight > 0)
+  }, [])
+
+  const scrollToIndexCentered = useCallback((index: number) => {
+    if (!isReady()) return false
+    const virtuoso = virtuosoRef.current
+    if (!virtuoso) return false
+    virtuoso.scrollToIndex({ index, align: 'center', behavior: 'auto' })
+    return true
+  }, [isReady])
+
+  const scrollToMountedElement = useCallback((selector: string, attribute: string, value: string) => {
+    if (!isReady()) return false
+    const scroller = scrollerRef.current
+    if (!scroller) return false
+    const element = Array.from(scroller.querySelectorAll<HTMLElement>(selector))
+      .find((candidate) => candidate.getAttribute(attribute) === value)
+    if (!element) return false
+    const scrollerRect = scroller.getBoundingClientRect()
+    const elementRect = element.getBoundingClientRect()
+    const centeredTop = elementRect.top - scrollerRect.top + scroller.scrollTop - (scroller.clientHeight - elementRect.height) / 2
+    scroller.scrollTo({ top: Math.max(0, centeredTop), behavior: 'auto' })
+    return true
+  }, [isReady])
+
+  const cancelScheduledLocate = useCallback(() => {
+    const active = activeLocateRef.current
+    if (!active) return
+    activeLocateRef.current = null
+    active.cancel()
+  }, [])
+
+  const locateTarget = useCallback((target: { kind: 'chapter'; path: string } | { kind: 'volume'; key: string }) => {
+    const signature = target.kind === 'chapter' ? `chapter:${target.path}` : `volume:${target.key}`
+    if (activeLocateRef.current?.signature === signature) return
+    cancelScheduledLocate()
+    const startedAt = currentTimeMs()
+    let frame: number | null = null
+    let finished = false
+    const cleanup = () => {
+      if (frame === null) return
+      cancelAnimationFrame(frame)
+      frame = null
+    }
+    const cancel = () => {
+      if (finished) return
+      finished = true
+      cleanup()
+    }
+    const finish = (located: boolean) => {
+      if (finished) return
+      finished = true
+      cleanup()
+      if (activeLocateRef.current?.cancel === cancel) activeLocateRef.current = null
+      if (!located) return
+      if (target.kind === 'chapter') lastAutoLocatedRef.current = target.path
+      else lastAutoLocatedRef.current = null
+    }
+    const attempt = () => {
+      if (finished) return
+      frame = null
+      if (isReady()) {
+        suppressScrollCancelRef.current = true
+        let located = false
+        try {
+          if (target.kind === 'chapter') {
+            const index = rowIndexRef.current.get(target.path)
+            located = index !== undefined
+              ? scrollToIndexCentered(index)
+              : scrollToMountedElement('[data-chapter-path]', 'data-chapter-path', target.path)
+          } else {
+            const index = rowIndexByVolumeRef.current.get(target.key)
+            located = index !== undefined
+              ? scrollToIndexCentered(index)
+              : scrollToMountedElement('[data-outline-volume-key]', 'data-outline-volume-key', target.key)
+          }
+        } finally {
+          suppressScrollCancelRef.current = false
+        }
+        if (located) {
+          finish(true)
+          return
+        }
+      }
+      if (currentTimeMs() - startedAt >= LOCATE_RETRY_WINDOW_MS) {
+        finish(false)
+        return
+      }
+      frame = requestAnimationFrame(attempt)
+    }
+    activeLocateRef.current = { signature, cancel }
+    attempt()
+  }, [cancelScheduledLocate, isReady, scrollToIndexCentered, scrollToMountedElement])
+
+  const locateChapter = useCallback((path: string) => {
+    if (!chapterVolumeByPathRef.current.has(path)) return
+    const ancestors = ancestorVolumeKeys(containerKeysRef.current, path)
+    const expandable: string[] = []
+    if (isMobileRef.current) {
+      // Respect an explicit user collapse: target the volume header instead of
+      // overriding it, and locate the chapter again after the user expands it.
+      for (const key of ancestors) {
+        if (!collapsedVolumesRef.current.has(key)) continue
+        if (disclosure.isExplicitlyCollapsed(key)) {
+          disclosure.expandForReveal(expandable)
+          locateTarget({ kind: 'volume', key })
+          return
+        }
+        expandable.push(key)
+      }
+      disclosure.expandForReveal(expandable)
+    } else {
+      disclosure.expandForReveal(ancestors, { includeExplicit: true })
+    }
+    locateTarget({ kind: 'chapter', path })
+  }, [disclosure.expandForReveal, disclosure.isExplicitlyCollapsed, locateTarget])
+
+  useEffect(() => cancelScheduledLocate, [cancelScheduledLocate])
+
+  const handleScrollTopChange = useCallback((scrollTop: number) => {
+    if (activeLocateRef.current && !suppressScrollCancelRef.current && scrollTop > 0) cancelScheduledLocate()
+    setListScrolled(scrollTop > 0)
+    setBackToTopVisible(scrollTop > BACK_TO_TOP_THRESHOLD_PX)
+  }, [cancelScheduledLocate])
 
   const latestChapterPlan = chapterPlans.at(-1)
   const historicalPlans = useMemo(() => chapterPlans.slice(0, -1), [chapterPlans])
   const latestChapter = chapters.at(-1)
   useEffect(() => { if (selectedFile && historicalPlans.some((p) => p.path === selectedFile)) setPlanHistoryOpen(true) }, [historicalPlans, selectedFile])
 
-  const chapterVolumeByPath = useMemo(() => new Map(volumes.flatMap((v) => v.chapters.map((ch) => [ch.path, parentDir(ch.path)] as const))), [volumes])
   const titleByPath = useMemo(() => new Map([...chapters.map((ch) => [ch.path, ch.display_title] as const), ...containers.map((c) => [c.key, c.label] as const)]), [chapters, containers])
   const existingPaths = useMemo(() => flattenFileTree(tree), [tree])
   const existingPathsRef = useRef(existingPaths); existingPathsRef.current = existingPaths
   const canCreateOrInsert = Boolean(props.onCreateItem || props.onInsertManuscriptItem)
 
+  const handleDeleteWithRenumber = useCallback(async (path: string, renumber: boolean): Promise<void> => {
+    const result = await props.onDeleteManuscriptItem?.(path, renumber)
+    disclosure.forgetSubtree(path)
+    if (result?.renames?.length) disclosure.applyPathRenames(result.renames)
+  }, [disclosure.applyPathRenames, disclosure.forgetSubtree, props.onDeleteManuscriptItem])
   const baseHandlers = useMemo<OutlineFileActionHandlers>(() => ({
     onOpenInReference: props.onOpenInReference, onReferenceFile: props.onReferenceFile, onRevealFile: props.onRevealFile, onRenameItem: props.onRenameItem, onDeleteItem: props.onDeleteItem,
   }), [props.onDeleteItem, props.onOpenInReference, props.onReferenceFile, props.onRenameItem, props.onRevealFile])
@@ -109,47 +339,83 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
   [structure, titleByPath])
   const rowHandlers = useMemo<OutlineFileActionHandlers>(() => ({
     ...baseHandlers,
-    onDeleteWithRenumber: props.onDeleteManuscriptItem ? async (path, renumber) => { const res = await props.onDeleteManuscriptItem!(path, renumber); if (res?.renames?.length) remapCollapsed(res.renames, path) } : undefined,
+    onDeleteWithRenumber: props.onDeleteManuscriptItem ? handleDeleteWithRenumber : undefined,
     onCreateChapter: canCreateOrInsert ? (volumePath) => setCreateRequest({ kind: structure === 'sections' && volumePath.split('/').length === 3 ? 'section' : 'chapter', parentPath: volumePath }) : undefined,
     onInsertBefore: props.onInsertManuscriptItem ? (anchor) => openInsert(anchor, 'before') : undefined,
     onInsertAfter: props.onInsertManuscriptItem ? (anchor) => openInsert(anchor, 'after') : undefined,
     onExportTxt: props.onExportTxt,
-  }), [baseHandlers, canCreateOrInsert, openInsert, props.onDeleteManuscriptItem, props.onExportTxt, props.onInsertManuscriptItem, remapCollapsed, structure])
+  }), [baseHandlers, canCreateOrInsert, handleDeleteWithRenumber, openInsert, props.onDeleteManuscriptItem, props.onExportTxt, props.onInsertManuscriptItem, structure])
   const fileOperations = useMemo<OutlineFileMenuOperations>(() => ({
     projectId, workspace, getExistingPaths: () => existingPathsRef.current, onCopyItem: props.onCopyItem,
   }), [projectId, props.onCopyItem, workspace])
   const onSelectFileProp = props.onSelectFile
   const handleSelectFile = useCallback((path: string) => { panelSelectionRef.current = true; void onSelectFileProp(path) }, [onSelectFileProp])
 
-  const locateChapter = useCallback((path: string) => {
-    const volumeKey = chapterVolumeByPath.get(path)
-    if (!volumeKey) return
-    setCollapsedVolumes((prev) => new Set([...prev].filter((key) => key !== volumeKey && !volumeKey.startsWith(`${key}/`))))
-    if (locateFrameRef.current !== null) cancelAnimationFrame(locateFrameRef.current)
-    locateFrameRef.current = requestAnimationFrame(() => {
-      locateFrameRef.current = requestAnimationFrame(() => {
-        locateFrameRef.current = null
-        const visible = Array.from(scrollerRef.current?.querySelectorAll<HTMLElement>('[data-chapter-path]') ?? []).find((el) => el.dataset.chapterPath === path)
-        if (visible) { visible.scrollIntoView({ block: 'center', behavior: 'auto' }); return }
-        const index = rowIndexRef.current.get(path)
-        if (index !== undefined) virtuosoRef.current?.scrollToIndex({ index, align: 'center', behavior: 'auto' })
-      })
-    })
-  }, [chapterVolumeByPath])
-  useEffect(() => () => { if (locateFrameRef.current !== null) cancelAnimationFrame(locateFrameRef.current) }, [])
+  const selectedIsChapter = selectedFile !== null && chapterVolumeByPath.has(selectedFile)
 
+  // External chapter selection (editor tab, search, remounted outline) locates the chapter in view.
   useEffect(() => {
     const fromPanel = panelSelectionRef.current
     panelSelectionRef.current = false
-    if (!selectedFile || !chapters.length || !chapterVolumeByPath.has(selectedFile) || revealRequest?.path === selectedFile) return
-    if (fromPanel || lastAutoLocatedRef.current === selectedFile) { lastAutoLocatedRef.current = selectedFile; return }
-    lastAutoLocatedRef.current = selectedFile
+    if (!selectedFile || chapters.length === 0 || !selectedIsChapter) {
+      cancelScheduledLocate()
+      return
+    }
+    if (revealRequest?.path === selectedFile) return
+    if (fromPanel) {
+      cancelScheduledLocate()
+      lastAutoLocatedRef.current = selectedFile
+      return
+    }
+    if (lastAutoLocatedRef.current === selectedFile) return
     locateChapter(selectedFile)
-  }, [chapterVolumeByPath, chapters.length, locateChapter, revealRequest?.path, selectedFile])
+  }, [cancelScheduledLocate, chapters.length, locateChapter, revealRequest?.path, selectedFile, selectedIsChapter])
+
   useEffect(() => { if (revealRequest?.path) locateChapter(revealRequest.path) }, [locateChapter, revealRequest?.nonce, revealRequest?.path])
+
+  // Each mobile drawer open requests one fresh locate, even when the chapter was already located.
+  useEffect(() => {
+    if (!isMobile || props.mobileOpenNonce === undefined) return
+    if (lastMobileOpenNonceRef.current === props.mobileOpenNonce) return
+    lastMobileOpenNonceRef.current = props.mobileOpenNonce
+    if (!selectedFile || !selectedIsChapter) return
+    lastAutoLocatedRef.current = null
+    locateChapter(selectedFile)
+  }, [isMobile, locateChapter, props.mobileOpenNonce, selectedFile, selectedIsChapter])
+
+  // Once a user expands the previously collapsed current volume, bring the chapter back into view.
+  useEffect(() => {
+    if (!isMobile || !selectedFile || !selectedIsChapter) return
+    if (lastAutoLocatedRef.current === selectedFile) return
+    const ancestors = ancestorVolumeKeys(containerKeys, selectedFile)
+    const blocked = ancestors.some((key) => collapsedVolumes.has(key) && disclosure.isExplicitlyCollapsed(key))
+    if (blocked) return
+    locateChapter(selectedFile)
+  }, [collapsedVolumes, containerKeys, disclosure.isExplicitlyCollapsed, isMobile, locateChapter, selectedFile, selectedIsChapter])
+
+  const handleToggleVolume = useCallback((key: string) => {
+    const wasCollapsed = collapsedVolumesRef.current.has(key)
+    disclosure.toggleVolume(key)
+    const target = selectedFileRef.current
+    if (!wasCollapsed && target && (target === key || target.startsWith(`${key}/`))) {
+      lastAutoLocatedRef.current = null
+    }
+  }, [disclosure.toggleVolume])
+  const toggleAllVolumes = useCallback(() => {
+    const shouldExpand = containers.length > 0 && containers.every((v) => collapsedVolumesRef.current.has(v.key))
+    if (!shouldExpand) {
+      const target = selectedFileRef.current
+      if (target && containers.some((v) => target === v.key || target.startsWith(`${v.key}/`))) {
+        lastAutoLocatedRef.current = null
+      }
+    }
+    disclosure.setAllCollapsed(!shouldExpand, containerKeysRef.current)
+  }, [containers, disclosure.setAllCollapsed])
 
   const allCollapsed = containers.length > 0 && containers.every((v) => collapsedVolumes.has(v.key))
   const latestChapterPath = latestChapter?.path ?? null
+  const currentVolumeLabel = t('outline.currentChapterVolume')
+  const currentVolumeBadge = t('common.current')
   const renderPlanItem = (doc: DocumentPreview) => {
     const selected = selectedFile === doc.path
     return (
@@ -199,7 +465,7 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
             <span className="shrink-0">{t('bookStructure.manuscript')}</span>
             <div className="flex items-center gap-1">
               {containers.length > 0 && (
-                <TooltipIconButton label={t(allCollapsed ? 'common.expandAll' : 'common.collapseAll')} tooltipSide="bottom" className="shrink-0" onClick={() => setCollapsedVolumes((prev) => (containers.every((v) => prev.has(v.key)) ? new Set() : new Set(containers.map((v) => v.key))))}>
+                <TooltipIconButton label={t(allCollapsed ? 'common.expandAll' : 'common.collapseAll')} tooltipSide="bottom" className="shrink-0" onClick={toggleAllVolumes}>
                   {allCollapsed ? <ChevronsUpDown className="h-3.5 w-3.5" /> : <ChevronsDownUp className="h-3.5 w-3.5" />}
                 </TooltipIconButton>
               )}
@@ -232,20 +498,34 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
   )
 
   const chapterCountLabel = useCallback((count: number) => t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count }), [structure, t])
-  const handleToggleVolume = useCallback((key: string) => setCollapsedVolumes((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next }), [])
   const listContext = useMemo<OutlineListContext>(() => ({
     header, selectedFile, chapterCountLabel, onToggleVolume: handleToggleVolume,
     onSelectFile: handleSelectFile, onSetChapterConfirmed: props.onSetChapterConfirmed, handlers: rowHandlers, isSectionsStructure: structure === 'sections', fileOperations,
-  }), [chapterCountLabel, fileOperations, handleSelectFile, handleToggleVolume, header, props.onSetChapterConfirmed, rowHandlers, selectedFile, structure])
+    isMobile, currentVolumeLabel, currentVolumeBadge,
+  }), [chapterCountLabel, currentVolumeBadge, currentVolumeLabel, fileOperations, handleSelectFile, handleToggleVolume, header, isMobile, props.onSetChapterConfirmed, rowHandlers, selectedFile, structure])
+  const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
+    const next = element instanceof HTMLElement ? element : null
+    scrollerRef.current = next
+    setScrollerElement((current) => (current === next ? current : next))
+  }, [])
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      onWheel={cancelScheduledLocate}
+      onTouchMove={cancelScheduledLocate}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'PageUp' || event.key === 'PageDown' || event.key === 'Home' || event.key === 'End') {
+          cancelScheduledLocate()
+        }
+      }}
+    >
       {headerPinned && bookSettingsFrame}
       <Virtuoso
-        ref={virtuosoRef} scrollerRef={(el) => { scrollerRef.current = el instanceof HTMLElement ? el : null }}
+        ref={virtuosoRef} scrollerRef={handleScrollerRef}
         data={rows} context={listContext} components={OUTLINE_COMPONENTS} computeItemKey={(_i, r) => r.key} itemContent={renderOutlineRow}
         initialItemCount={Math.min(rows.length, 24)} overscan={{ main: 240, reverse: 120 }} increaseViewportBy={{ top: 160, bottom: 320 }}
-        onScroll={(e) => { const top = e.currentTarget.scrollTop; setListScrolled(top > 0); setBackToTopVisible(top > 320) }}
+        onScroll={(e) => handleScrollTopChange(e.currentTarget.scrollTop)}
         role="navigation" aria-label={t('planning.outlineNavigation')} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden [overflow-anchor:none]"
       />
       {canCreateOrInsert && (
@@ -254,8 +534,11 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
           defaultParentPath={(selectedFile && chapterVolumeByPath.get(selectedFile)) || latestChapter?.volume_path || 'chapters'}
           onOpenChange={(open) => { if (!open) setCreateRequest(null) }} onCreateItem={props.onCreateItem} onInsertItem={props.onInsertManuscriptItem}
           onCreated={(path, type, result) => {
-            if (result?.renames?.length) remapCollapsed(result.renames)
-            if (type === 'dir') { setCollapsedVolumes((prev) => new Set([...prev].filter((parent) => !path.startsWith(parent)))); return }
+            if (result?.renames?.length) disclosure.applyPathRenames(result.renames)
+            if (type === 'dir') {
+              disclosure.expandForReveal(ancestorVolumeKeys(containerKeysRef.current, path))
+              return
+            }
             panelSelectionRef.current = false; lastAutoLocatedRef.current = null
             return props.onSelectFile(path)
           }}
@@ -270,8 +553,10 @@ function renderOutlineRow(_index: number, row: OutlineRow, ctx: OutlineListConte
     const { volume, expanded } = row
     const countLabel = ctx.chapterCountLabel(volume.chapters.length)
     const isChapterDir = ctx.isSectionsStructure && volume.depth === 1
+    const isCurrentVolume = Boolean(ctx.isMobile && ctx.selectedFile && volume.chapters.some((chapter) => chapter.path === ctx.selectedFile))
+    const ariaLabel = `${volume.label} ${countLabel}${isCurrentVolume && ctx.currentVolumeLabel ? ` ${ctx.currentVolumeLabel}` : ''}`
     return (
-      <div className="pb-1 pr-2 pt-1.5" style={{ paddingLeft: 8 + (volume.depth || 0) * 16 }}>
+      <div className="pb-1 pr-2 pt-1.5" style={{ paddingLeft: 8 + (volume.depth || 0) * 16 }} data-outline-volume-key={volume.key}>
         <OutlineFileActions
           path={volume.key} onCreateChapter={ctx.handlers.onCreateChapter} createChapterLabel={volume.depth === 1 ? 'bookStructure.section' : 'planning.create.chapter'}
           onInsertBefore={isChapterDir ? ctx.handlers.onInsertBefore : undefined} insertBeforeLabel="bookStructure.insertChapterBefore"
@@ -280,10 +565,21 @@ function renderOutlineRow(_index: number, row: OutlineRow, ctx: OutlineListConte
           onDeleteWithRenumber={ctx.handlers.onDeleteWithRenumber} deleteRenumberLabel={isChapterDir ? 'bookStructure.deleteRenumberChapters' : 'bookStructure.deleteRenumberVolume'}
           fileOperations={ctx.fileOperations}
         >
-          <button type="button" aria-label={`${volume.label} ${countLabel}`} aria-expanded={expanded} onClick={() => ctx.onToggleVolume(volume.key)} className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-8 text-left">
+          <button type="button" aria-label={ariaLabel} aria-expanded={expanded} aria-current={isCurrentVolume ? 'true' : undefined} onClick={() => ctx.onToggleVolume(volume.key)} className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-8 text-left">
             {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />}
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
             <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--nova-text)]">{volume.label}</span>
+            {isCurrentVolume ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--nova-text-muted)]"
+                data-outline-current-volume="true"
+                title={ctx.currentVolumeLabel}
+                aria-hidden="true"
+              >
+                <span className="size-1.5 rounded-full bg-[var(--nova-success)]" />
+                {ctx.currentVolumeBadge ? <span className="max-w-16 truncate">{ctx.currentVolumeBadge}</span> : null}
+              </span>
+            ) : null}
             <span className="shrink-0 text-[11px] text-[var(--nova-text-faint)]">{countLabel}</span>
           </button>
         </OutlineFileActions>

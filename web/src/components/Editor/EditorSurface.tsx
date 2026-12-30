@@ -18,6 +18,7 @@ export function EditorSurface({
   containerRef, editor, settings, themeStyle, nativeIndent, searchOpen, onSearchOpenChange, searchStateRef,
   searchIntent, active, showSelectionToolbar, selectionToolbarMode = 'quote', selectionLeadingAction,
   onSelectionAction, selectionSecondaryAction, reviewAnnotations, loreLensOverlay, inlineEditOverlay,
+  startOfChapter, endOfChapter,
 }: {
   containerRef: RefObject<HTMLDivElement | null>
   editor: Editor | null
@@ -37,6 +38,10 @@ export function EditorSurface({
   reviewAnnotations?: ReactNode
   loreLensOverlay?: ReactNode
   inlineEditOverlay?: ReactNode
+  /** Mobile start-of-chapter prompt rendered before the editor content. */
+  startOfChapter?: ReactNode
+  /** Mobile end-of-chapter prompt rendered in the document flow after the editor content. */
+  endOfChapter?: ReactNode
 }) {
   const { t } = useTranslation()
   const [query, setQuery] = useState('')
@@ -94,6 +99,7 @@ export function EditorSurface({
   return (
     <div
       ref={containerRef}
+      data-editor-scroll="true"
       className="relative flex-1 overflow-y-auto px-4 py-6 md:px-10 md:py-8"
       style={{
         background: themeStyle.background,
@@ -102,6 +108,7 @@ export function EditorSurface({
         ['--nova-editor-line-height' as string]: String(settings.lineHeight),
         ['--nova-editor-first-line-indent' as string]: settings.firstLineIndent && !nativeIndent ? '2em' : '0',
         ['--nova-editor-dialogue-highlight' as string]: settings.dialogueHighlightColor || themeStyle.dialogueHighlight,
+        overscrollBehaviorY: 'contain',
       }}
     >
       {searchOpen && (
@@ -153,7 +160,9 @@ export function EditorSurface({
           )}
         </div>
       )}
+      {startOfChapter}
       <EditorContent editor={editor} className={`editor-content editor-theme-${settings.theme}`} />
+      {endOfChapter}
       {reviewAnnotations}
       {loreLensOverlay}
       {inlineEditOverlay}
