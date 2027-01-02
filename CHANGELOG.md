@@ -12,6 +12,16 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+#### 中文
+
+- 修复 macOS 聊天输入框使用拼音输入中文后残留重复字母的问题。
+
+#### English
+
+- Fixed repeated pinyin letters left behind after committing Chinese text in the chat input on macOS.
+
 ## [v0.10.1] - 2026-12-30
 
 ### Brief / 简要说明

@@ -280,7 +280,11 @@ export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerT
           hasTokens && 'text-transparent caret-[var(--nova-text)] selection:bg-[color-mix(in_srgb,var(--nova-accent-blue)_26%,transparent)] selection:text-transparent',
         )}
         onScroll={syncMirrorScroll}
-        onChange={(e) => { commitValue(e.target.value, e.target.selectionStart); syncMirrorScroll() }}
+        onChange={(e) => {
+          // Leave native selection intact: collapsing the marked range cancels IME composition in WebKit.
+          commitValue(e.currentTarget.value)
+          syncMirrorScroll()
+        }}
         onSelect={(e) => { const el = e.currentTarget; if (el.selectionStart === el.selectionEnd) emitTrigger(latestValueRef.current, el.selectionStart); else onTriggerChange?.(null) }}
         onKeyDown={handleKeyDown}
       />
