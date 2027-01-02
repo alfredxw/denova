@@ -15,6 +15,27 @@ import { searchInputCommands } from './input-command-search'
 import { formatCompactSessionTime } from './session-time'
 
 describe('ComposerTokenInput', () => {
+  it('preserves the IME marked range until Chinese text replaces it', () => {
+    function DraftBox() {
+      const [value, setValue] = useState('前后')
+      return <ComposerTokenInput value={value} onChange={setValue} />
+    }
+    render(<DraftBox />)
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox')
+    fireEvent.compositionStart(input)
+    for (const pinyin of ['n', 'ni', 'nihao']) {
+      fireEvent.input(input, {
+        isComposing: true, inputType: 'insertCompositionText', data: pinyin,
+        target: { value: `前${pinyin}后`, selectionStart: 1, selectionEnd: 1 + pinyin.length },
+      })
+      expect([input.selectionStart, input.selectionEnd]).toEqual([1, 1 + pinyin.length])
+    }
+    fireEvent.input(input, { isComposing: true, target: { value: '前你好后', selectionStart: 3, selectionEnd: 3 } })
+    fireEvent.compositionEnd(input, { data: '你好' })
+    expect(input).toHaveValue('前你好后')
+    expect([input.selectionStart, input.selectionEnd]).toEqual([3, 3])
+  })
+
   it('preserves drafts across suggestion sync, deletes tokens atomically (except IME), and handles Chinese slash trigger', () => {
     const ref = createRef<ComposerTokenInputHandle>()
     const onTokenRemove = vi.fn(), onTrigger = vi.fn()
